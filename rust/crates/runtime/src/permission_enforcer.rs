@@ -231,7 +231,8 @@ fn is_read_only_command(command: &str) -> bool {
             | "rustc"
             | "git"
             | "gh"
-    ) && !command.contains("-i ")
+    ) && crate::permissions::is_single_shell_command(command)
+        && !command.contains("-i ")
         && !command.contains("--in-place")
         && !command.contains(" > ")
         && !command.contains(" >> ")
@@ -467,6 +468,14 @@ mod tests {
         // then
         assert!(!overwrite_result);
         assert!(!append_result);
+    }
+
+    #[test]
+    fn bash_heuristic_rejects_a_second_command() {
+        assert!(!is_read_only_command("cat file.txt; rm -rf x"));
+        assert!(!is_read_only_command("git log && rm -rf x"));
+        assert!(!is_read_only_command("ls $(rm -rf x)"));
+        assert!(!is_read_only_command("cat file.txt>out.txt"));
     }
 
     #[test]

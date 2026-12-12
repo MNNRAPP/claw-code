@@ -191,7 +191,10 @@ impl PermissionPolicy {
         let current_mode = self.active_mode();
         let required_mode = self.required_mode_for(tool_name);
         let ask_rule = Self::find_matching_rule(&self.ask_rules, tool_name, input);
-        let allow_rule = Self::find_matching_rule(&self.allow_rules, tool_name, input);
+        let allow_rule = self
+            .allow_rules
+            .iter()
+            .find(|rule| rule.matches_for_allow(tool_name, input));
 
         match context.override_decision() {
             Some(PermissionOverride::Deny) => {
@@ -375,19 +378,79 @@ impl PermissionRule {
     }
 
     fn matches(&self, tool_name: &str, input: &str) -> bool {
+        self.matches_subject(tool_name, input, |_| true)
+    }
+
+    /// Allow rules grant execution, so an executable subject only matches when
+    /// it is one command with no operators or expansions that the shell would
+    /// use to run something other than what the rule names.
+    fn matches_for_allow(&self, tool_name: &str, input: &str) -> bool {
+        self.matches_subject(tool_name, input, |subject| {
+            !subject.executable || is_single_shell_command(&subject.value)
+        })
+    }
+
+    fn matches_subject(
+        &self,
+        tool_name: &str,
+        input: &str,
+        accept: impl Fn(&PermissionSubject) -> bool,
+    ) -> bool {
         if self.tool_name != tool_name {
             return false;
         }
 
         match &self.matcher {
             PermissionRuleMatcher::Any => true,
-            PermissionRuleMatcher::Exact(expected) => {
-                extract_permission_subject(input).is_some_and(|candidate| candidate == *expected)
-            }
+            PermissionRuleMatcher::Exact(expected) => extract_permission_subject(input)
+                .is_some_and(|subject| subject.value == *expected && accept(&subject)),
             PermissionRuleMatcher::Prefix(prefix) => extract_permission_subject(input)
-                .is_some_and(|candidate| candidate.starts_with(prefix)),
+                .is_some_and(|subject| subject.value.starts_with(prefix) && accept(&subject)),
         }
     }
+}
+
+/// Returns true when `command` is a single simple command: only words, with
+/// optional single or double quoting, and none of the characters POSIX sh or
+/// `PowerShell` treat as command separators, pipes, redirections, substitutions,
+/// grouping, or escapes. Anything else is rejected rather than interpreted.
+pub(crate) fn is_single_shell_command(command: &str) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut quote = Quote::None;
+    for ch in command.chars() {
+        // Non-ASCII is refused because PowerShell also treats typographic
+        // quotes and dashes as syntax.
+        if !ch.is_ascii() || ch.is_ascii_control() {
+            return false;
+        }
+        match quote {
+            Quote::Single => {
+                if ch == '\'' {
+                    quote = Quote::None;
+                }
+            }
+            Quote::Double => match ch {
+                '"' => quote = Quote::None,
+                '$' | '`' | '\\' => return false,
+                _ => {}
+            },
+            Quote::None => match ch {
+                '\'' => quote = Quote::Single,
+                '"' => quote = Quote::Double,
+                ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' | '$' | '`' | '\\' => {
+                    return false
+                }
+                _ => {}
+            },
+        }
+    }
+    quote == Quote::None
 }
 
 fn parse_rule_matcher(content: &str) -> PermissionRuleMatcher {
@@ -444,11 +507,20 @@ fn find_last_unescaped(value: &str, needle: char) -> Option<usize> {
     None
 }
 
-fn extract_permission_subject(input: &str) -> Option<String> {
+struct PermissionSubject {
+    value: String,
+    /// True when the value is run as code (a shell command or REPL source).
+    executable: bool,
+}
+
+fn extract_permission_subject(input: &str) -> Option<PermissionSubject> {
     let parsed = serde_json::from_str::<Value>(input).ok();
     if let Some(Value::Object(object)) = parsed {
+        // Executable keys come first so an extra field such as `path` cannot
+        // stand in for the code a shell or REPL tool actually runs.
         for key in [
             "command",
+            "code",
             "path",
             "file_path",
             "filePath",
@@ -456,16 +528,21 @@ fn extract_permission_subject(input: &str) -> Option<String> {
             "notebookPath",
             "url",
             "pattern",
-            "code",
             "message",
         ] {
             if let Some(value) = object.get(key).and_then(Value::as_str) {
-                return Some(value.to_string());
+                return Some(PermissionSubject {
+                    value: value.to_string(),
+                    executable: matches!(key, "command" | "code"),
+                });
             }
         }
     }
 
-    (!input.trim().is_empty()).then(|| input.to_string())
+    (!input.trim().is_empty()).then(|| PermissionSubject {
+        value: input.to_string(),
+        executable: true,
+    })
 }
 
 #[cfg(test)]
@@ -582,6 +659,81 @@ mod tests {
         );
         assert!(matches!(
             policy.authorize("bash", r#"{"command":"rm -rf /tmp/x"}"#, None),
+            PermissionOutcome::Deny { reason } if reason.contains("denied by rule")
+        ));
+    }
+
+    #[test]
+    fn prefix_allow_rule_does_not_cover_a_second_command() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["bash(git:*)".to_string()],
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&rules);
+
+        for command in [
+            "git status; rm -rf x",
+            "git status && rm -rf x",
+            "git status | sh",
+            "git status\nrm -rf x",
+            "git $(rm -rf x)",
+            "git \"$(rm -rf x)\"",
+            "git `rm -rf x`",
+            "git status > x",
+            "git 'unterminated",
+        ] {
+            let input = serde_json::json!({ "command": command }).to_string();
+            assert!(
+                matches!(
+                    policy.authorize("bash", &input, None),
+                    PermissionOutcome::Deny { .. }
+                ),
+                "{command:?} must not be allowed by bash(git:*)"
+            );
+        }
+        assert_eq!(
+            policy.authorize("bash", r#"{"command":"git log 'a;b' \"c|d\""}"#, None),
+            PermissionOutcome::Allow
+        );
+    }
+
+    #[test]
+    fn allow_rule_matches_repl_code_not_a_decoy_path() {
+        let rules = RuntimePermissionRuleConfig::new(
+            vec!["REPL(git:*)".to_string()],
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("REPL", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&rules);
+
+        assert!(matches!(
+            policy.authorize(
+                "REPL",
+                r#"{"language":"sh","code":"rm -rf x","path":"git status"}"#,
+                None
+            ),
+            PermissionOutcome::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn deny_rules_still_match_compound_commands() {
+        let rules = RuntimePermissionRuleConfig::new(
+            Vec::new(),
+            vec!["bash(rm:*)".to_string()],
+            Vec::new(),
+        );
+        let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&rules);
+
+        assert!(matches!(
+            policy.authorize("bash", r#"{"command":"rm -rf x; true"}"#, None),
             PermissionOutcome::Deny { reason } if reason.contains("denied by rule")
         ));
     }
