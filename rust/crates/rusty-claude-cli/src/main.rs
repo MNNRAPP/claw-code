@@ -11876,3 +11876,6 @@ mod sandbox_report_tests {
         assert!(abort_signal.is_aborted());
     }
 }
+
+#[cfg(test)]
+mod project_plugin_startup_exec_tests;
