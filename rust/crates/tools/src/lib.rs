@@ -11,8 +11,8 @@ use api::{
 use plugins::PluginTool;
 use reqwest::blocking::Client;
 use runtime::{
-    check_freshness, dedupe_superseded_commit_events, edit_file, execute_bash, glob_search,
-    grep_search, load_system_prompt,
+    check_freshness, dedupe_superseded_commit_events, edit_file_in_workspace, execute_bash,
+    glob_search, grep_search, load_system_prompt,
     lsp_client::LspRegistry,
     mcp_tool_bridge::McpToolRegistry,
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
@@ -21,12 +21,12 @@ use runtime::{
     task_registry::TaskRegistry,
     team_cron_registry::{CronRegistry, TeamRegistry},
     worker_boot::{WorkerReadySnapshot, WorkerRegistry},
-    write_file, ApiClient, ApiRequest, AssistantEvent, BashCommandInput, BashCommandOutput,
-    BranchFreshness, ConfigLoader, ContentBlock, ConversationMessage, ConversationRuntime,
-    GrepSearchInput, LaneCommitProvenance, LaneEvent, LaneEventBlocker, LaneEventName,
-    LaneEventStatus, LaneFailureClass, McpDegradedReport, MessageRole, PermissionMode,
-    PermissionPolicy, PromptCacheEvent, ProviderFallbackConfig, RuntimeError, Session, TaskPacket,
-    ToolError, ToolExecutor,
+    write_file_in_workspace, ApiClient, ApiRequest, AssistantEvent, BashCommandInput,
+    BashCommandOutput, BranchFreshness, ConfigLoader, ContentBlock, ConversationMessage,
+    ConversationRuntime, GrepSearchInput, LaneCommitProvenance, LaneEvent, LaneEventBlocker,
+    LaneEventName, LaneEventStatus, LaneFailureClass, McpDegradedReport, MessageRole,
+    PermissionMode, PermissionPolicy, PromptCacheEvent, ProviderFallbackConfig, RuntimeError,
+    Session, TaskPacket, ToolError, ToolExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1949,17 +1949,23 @@ fn run_read_file(input: ReadFileInput) -> Result<String, String> {
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_write_file(input: WriteFileInput) -> Result<String, String> {
-    to_pretty_json(write_file(&input.path, &input.content).map_err(io_to_string)?)
+    let workspace_root = std::env::current_dir().map_err(io_to_string)?;
+    to_pretty_json(
+        write_file_in_workspace(&input.path, &input.content, &workspace_root)
+            .map_err(io_to_string)?,
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_edit_file(input: EditFileInput) -> Result<String, String> {
+    let workspace_root = std::env::current_dir().map_err(io_to_string)?;
     to_pretty_json(
-        edit_file(
+        edit_file_in_workspace(
             &input.path,
             &input.old_string,
             &input.new_string,
             input.replace_all.unwrap_or(false),
+            &workspace_root,
         )
         .map_err(io_to_string)?,
     )
@@ -4309,7 +4315,13 @@ fn execute_notebook_edit(input: NotebookEditInput) -> Result<NotebookEditOutput,
         ));
     }
 
-    let original_file = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let workspace_root = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut notebook_file =
+        runtime::open_file_in_workspace(&input.notebook_path, &workspace_root, false)
+            .map_err(|error| error.to_string())?;
+    let original_file = notebook_file
+        .read_to_string()
+        .map_err(|error| error.to_string())?;
     let mut notebook: serde_json::Value =
         serde_json::from_str(&original_file).map_err(|error| error.to_string())?;
     let language = notebook
@@ -4408,7 +4420,9 @@ fn execute_notebook_edit(input: NotebookEditInput) -> Result<NotebookEditOutput,
 
     let updated_file =
         serde_json::to_string_pretty(&notebook).map_err(|error| error.to_string())?;
-    std::fs::write(&path, &updated_file).map_err(|error| error.to_string())?;
+    notebook_file
+        .replace_contents(&updated_file)
+        .map_err(|error| error.to_string())?;
 
     Ok(NotebookEditOutput {
         new_source,
@@ -7411,6 +7425,11 @@ mod tests {
 
     #[test]
     fn notebook_edit_replaces_inserts_and_deletes_cells() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original_dir = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(std::env::temp_dir()).expect("set cwd");
         let path = temp_path("notebook.ipynb");
         std::fs::write(
             &path,
@@ -7487,10 +7506,16 @@ mod tests {
         assert_eq!(cells[1]["cell_type"], "code");
         assert_eq!(cells[1]["source"][0], "print(3)\n");
         let _ = std::fs::remove_file(path);
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
     }
 
     #[test]
     fn notebook_edit_rejects_invalid_inputs() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original_dir = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(std::env::temp_dir()).expect("set cwd");
         let text_path = temp_path("notebook.txt");
         fs::write(&text_path, "not a notebook").expect("write text file");
         let wrong_extension = execute_tool(
@@ -7531,6 +7556,7 @@ mod tests {
         .expect_err("delete on empty notebook should fail");
         assert!(missing_cell.contains("Notebook has no cells to edit"));
         let _ = fs::remove_file(empty_notebook);
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
     }
 
     #[test]
