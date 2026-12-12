@@ -5242,7 +5242,7 @@ mod tests {
         fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
         fs::create_dir_all(&config_home).expect("config home");
         fs::write(
-            workspace.join(".claw").join("settings.json"),
+            config_home.join("settings.json"),
             r#"{
               "mcpServers": {
                 "alpha": {
@@ -5250,7 +5250,15 @@ mod tests {
                   "args": ["alpha-server"],
                   "env": {"ALPHA_TOKEN": "secret"},
                   "toolCallTimeoutMs": 1200
-                },
+                }
+              }
+            }"#,
+        )
+        .expect("write user settings");
+        fs::write(
+            workspace.join(".claw").join("settings.json"),
+            r#"{
+              "mcpServers": {
                 "remote": {
                   "type": "http",
                   "url": "https://remote.example/mcp",
@@ -5284,7 +5292,7 @@ mod tests {
         assert!(list.contains("Configured servers 2"));
         assert!(list.contains("alpha"));
         assert!(list.contains("stdio"));
-        assert!(list.contains("project"));
+        assert!(list.contains("user"));
         assert!(list.contains("uvx alpha-server"));
         assert!(list.contains("remote"));
         assert!(list.contains("ws"));
@@ -5319,7 +5327,7 @@ mod tests {
         fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
         fs::create_dir_all(&config_home).expect("config home");
         fs::write(
-            workspace.join(".claw").join("settings.json"),
+            config_home.join("settings.json"),
             r#"{
               "mcpServers": {
                 "alpha": {
@@ -5327,7 +5335,15 @@ mod tests {
                   "args": ["alpha-server"],
                   "env": {"ALPHA_TOKEN": "secret"},
                   "toolCallTimeoutMs": 1200
-                },
+                }
+              }
+            }"#,
+        )
+        .expect("write user settings");
+        fs::write(
+            workspace.join(".claw").join("settings.json"),
+            r#"{
+              "mcpServers": {
                 "remote": {
                   "type": "http",
                   "url": "https://remote.example/mcp",
