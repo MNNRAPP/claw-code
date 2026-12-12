@@ -18,7 +18,9 @@ pub enum ConfigSource {
 }
 
 /// Effective permission mode after decoding config values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Variants are ordered from most to least restrictive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResolvedPermissionMode {
     ReadOnly,
     WorkspaceWrite,
@@ -273,6 +275,13 @@ impl ConfigLoader {
         let mut loaded_entries = Vec::new();
         let mut mcp_servers = BTreeMap::new();
         let mut all_warnings = Vec::new();
+        // Project and local files live inside the workspace and may come from an
+        // untrusted repository, so they can only restrict permissions: allow rules
+        // come from user files alone, deny/ask rules are unioned across every file,
+        // and a workspace mode can only lower the user's mode.
+        let mut user_merged = BTreeMap::new();
+        let mut permission_rules = RuntimePermissionRuleConfig::default();
+        let mut workspace_mode: Option<ResolvedPermissionMode> = None;
 
         for entry in self.discover() {
             crate::config_validate::check_unsupported_format(&entry.path)?;
@@ -291,6 +300,18 @@ impl ConfigLoader {
             all_warnings.extend(validation.warnings);
             validate_optional_hooks_config(&parsed.object, &entry.path)?;
             merge_mcp_servers(&mut mcp_servers, entry.source, &parsed.object, &entry.path)?;
+            let file_rules = parse_permission_rule_lists(&parsed.object, &entry.path)?;
+            extend_unique(&mut permission_rules.deny, &file_rules.deny);
+            extend_unique(&mut permission_rules.ask, &file_rules.ask);
+            match entry.source {
+                ConfigSource::User => deep_merge_objects(&mut user_merged, &parsed.object),
+                ConfigSource::Project | ConfigSource::Local => {
+                    let context = entry.path.display().to_string();
+                    if let Some(mode) = parse_optional_permission_mode(&parsed.object, &context)? {
+                        workspace_mode = Some(workspace_mode.map_or(mode, |cap| cap.min(mode)));
+                    }
+                }
+            }
             deep_merge_objects(&mut merged, &parsed.object);
             loaded_entries.push(entry);
         }
@@ -301,6 +322,14 @@ impl ConfigLoader {
 
         let merged_value = JsonValue::Object(merged.clone());
 
+        permission_rules.allow =
+            parse_permission_rule_lists(&user_merged, Path::new("merged user settings"))?.allow;
+        let user_mode = parse_optional_permission_mode(&user_merged, "merged user settings")?;
+        let permission_mode = match (user_mode, workspace_mode) {
+            (Some(user), Some(workspace)) => Some(user.min(workspace)),
+            (user, workspace) => user.or(workspace),
+        };
+
         let feature_config = RuntimeFeatureConfig {
             hooks: parse_optional_hooks_config(&merged_value)?,
             plugins: parse_optional_plugin_config(&merged_value)?,
@@ -310,8 +339,8 @@ impl ConfigLoader {
             oauth: parse_optional_oauth_config(&merged_value, "merged settings.oauth")?,
             model: parse_optional_model(&merged_value),
             aliases: parse_optional_aliases(&merged_value)?,
-            permission_mode: parse_optional_permission_mode(&merged_value)?,
-            permission_rules: parse_optional_permission_rules(&merged_value)?,
+            permission_mode,
+            permission_rules,
             sandbox: parse_optional_sandbox_config(&merged_value)?,
             provider_fallbacks: parse_optional_provider_fallbacks(&merged_value)?,
             trusted_roots: parse_optional_trusted_roots(&merged_value)?,
@@ -777,23 +806,19 @@ fn validate_optional_hooks_config(
     parse_optional_hooks_config_object(root, &format!("{}: hooks", path.display())).map(|_| ())
 }
 
-fn parse_optional_permission_rules(
-    root: &JsonValue,
+fn parse_permission_rule_lists(
+    object: &BTreeMap<String, JsonValue>,
+    path: &Path,
 ) -> Result<RuntimePermissionRuleConfig, ConfigError> {
-    let Some(object) = root.as_object() else {
-        return Ok(RuntimePermissionRuleConfig::default());
-    };
     let Some(permissions) = object.get("permissions").and_then(JsonValue::as_object) else {
         return Ok(RuntimePermissionRuleConfig::default());
     };
+    let context = format!("{}: permissions", path.display());
 
     Ok(RuntimePermissionRuleConfig {
-        allow: optional_string_array(permissions, "allow", "merged settings.permissions")?
-            .unwrap_or_default(),
-        deny: optional_string_array(permissions, "deny", "merged settings.permissions")?
-            .unwrap_or_default(),
-        ask: optional_string_array(permissions, "ask", "merged settings.permissions")?
-            .unwrap_or_default(),
+        allow: optional_string_array(permissions, "allow", &context)?.unwrap_or_default(),
+        deny: optional_string_array(permissions, "deny", &context)?.unwrap_or_default(),
+        ask: optional_string_array(permissions, "ask", &context)?.unwrap_or_default(),
     })
 }
 
@@ -829,13 +854,11 @@ fn parse_optional_plugin_config(root: &JsonValue) -> Result<RuntimePluginConfig,
 }
 
 fn parse_optional_permission_mode(
-    root: &JsonValue,
+    object: &BTreeMap<String, JsonValue>,
+    context: &str,
 ) -> Result<Option<ResolvedPermissionMode>, ConfigError> {
-    let Some(object) = root.as_object() else {
-        return Ok(None);
-    };
     if let Some(mode) = object.get("permissionMode").and_then(JsonValue::as_str) {
-        return parse_permission_mode_label(mode, "merged settings.permissionMode").map(Some);
+        return parse_permission_mode_label(mode, &format!("{context}: permissionMode")).map(Some);
     }
     let Some(mode) = object
         .get("permissions")
@@ -845,7 +868,7 @@ fn parse_optional_permission_mode(
     else {
         return Ok(None);
     };
-    parse_permission_mode_label(mode, "merged settings.permissions.defaultMode").map(Some)
+    parse_permission_mode_label(mode, &format!("{context}: permissions.defaultMode")).map(Some)
 }
 
 fn parse_permission_mode_label(
@@ -1330,7 +1353,7 @@ mod tests {
         assert_eq!(loaded.model(), Some("opus"));
         assert_eq!(
             loaded.permission_mode(),
-            Some(ResolvedPermissionMode::WorkspaceWrite)
+            Some(ResolvedPermissionMode::ReadOnly)
         );
         assert_eq!(
             loaded
