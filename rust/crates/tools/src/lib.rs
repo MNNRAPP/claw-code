@@ -5363,6 +5363,9 @@ pub mod lane_completion;
 pub mod pdf_extract;
 
 #[cfg(test)]
+mod workspace_write_path_escape;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::collections::BTreeSet;
