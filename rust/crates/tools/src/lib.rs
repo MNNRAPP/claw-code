@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api::{
@@ -2554,9 +2556,19 @@ struct SearchHit {
 }
 
 fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
+    execute_web_fetch_on(input, FetchNetwork::PublicOnly)
+}
+
+fn execute_web_fetch_on(
+    input: &WebFetchInput,
+    network: FetchNetwork,
+) -> Result<WebFetchOutput, String> {
     let started = Instant::now();
-    let client = build_http_client()?;
+    let client = build_web_fetch_client(network)?;
     let request_url = normalize_fetch_url(&input.url)?;
+    let parsed_request_url =
+        reqwest::Url::parse(&request_url).map_err(|error| error.to_string())?;
+    check_fetch_destination(&parsed_request_url, network)?;
     let response = client
         .get(request_url.clone())
         .send()
@@ -2648,6 +2660,158 @@ fn build_http_client() -> Result<Client, String> {
         .user_agent("clawd-rust-tools/0.1")
         .build()
         .map_err(|error| error.to_string())
+}
+
+const WEB_FETCH_MAX_REDIRECTS: usize = 10;
+
+/// Which destinations WebFetch may connect to. The URL comes from the model,
+/// so anything other than public addresses would let injected instructions
+/// read loopback services, the LAN, or cloud instance metadata.
+#[derive(Debug, Clone, Copy)]
+enum FetchNetwork {
+    PublicOnly,
+    #[cfg(test)]
+    AllowLocal,
+}
+
+impl FetchNetwork {
+    fn permits(self, ip: IpAddr) -> bool {
+        match self {
+            Self::PublicOnly => is_public_ip(ip),
+            #[cfg(test)]
+            Self::AllowLocal => true,
+        }
+    }
+}
+
+/// Resolves hostnames and hands the connector only permitted addresses, so the
+/// address that was checked is the one that is dialed.
+struct FetchResolver {
+    network: FetchNetwork,
+}
+
+impl reqwest::dns::Resolve for FetchResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let network = self.network;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let lookup_host = host.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                (lookup_host.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(Iterator::collect::<Vec<SocketAddr>>)
+            })
+            .await??;
+            let permitted = resolved
+                .into_iter()
+                .filter(|addr| network.permits(addr.ip()))
+                .collect::<Vec<_>>();
+            if permitted.is_empty() {
+                return Err(format!(
+                    "WebFetch refused {host}: it does not resolve to a public address"
+                )
+                .into());
+            }
+            Ok(Box::new(permitted.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn build_web_fetch_client(network: FetchNetwork) -> Result<Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > WEB_FETCH_MAX_REDIRECTS {
+            return attempt.error("WebFetch stopped after too many redirects");
+        }
+        match check_fetch_destination(attempt.url(), network) {
+            Ok(()) => attempt.follow(),
+            Err(error) => attempt.error(error),
+        }
+    });
+    // A proxy would resolve and connect on our behalf, out of reach of the
+    // resolver check, so WebFetch always connects directly.
+    Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(redirect_policy)
+        .dns_resolver(Arc::new(FetchResolver { network }))
+        .no_proxy()
+        .user_agent("clawd-rust-tools/0.1")
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+/// Checks the parts of a URL that are fixed before any connection: the scheme
+/// and IP-literal hosts, which the connector dials without consulting the
+/// resolver. Hostnames are checked by `FetchResolver` at connection time.
+fn check_fetch_destination(url: &reqwest::Url, network: FetchNetwork) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "WebFetch refused {url}: only http and https URLs are supported"
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("WebFetch refused {url}: URL has no host"))?;
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        if !network.permits(ip) {
+            return Err(format!(
+                "WebFetch refused {url}: {ip} is not a public address"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    let embedded_v4 = |high: u16, low: u16| {
+        let [a, b] = high.to_be_bytes();
+        let [c, d] = low.to_be_bytes();
+        Ipv4Addr::new(a, b, c, d)
+    };
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    // IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::/96) addresses carry an
+    // IPv4 destination in the low 32 bits; 6to4 (2002::/16) carries it in
+    // bits 16..48.
+    if segments[..6] == [0; 6] || segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return !ip.is_unspecified()
+            && !ip.is_loopback()
+            && is_public_ipv4(embedded_v4(segments[6], segments[7]));
+    }
+    if segments[0] == 0x2002 {
+        return is_public_ipv4(embedded_v4(segments[1], segments[2]));
+    }
+    !(ip.is_multicast()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xffc0) == 0xfec0
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        || (segments[0] == 0x2001 && segments[1] == 0))
 }
 
 fn normalize_fetch_url(url: &str) -> Result<String, String> {
@@ -5377,11 +5541,11 @@ mod tests {
 
     use super::{
         agent_permission_policy, allowed_tools_for_subagent, classify_lane_failure,
-        derive_agent_state, execute_agent_with_spawn, execute_tool, final_assistant_text,
-        maybe_commit_provenance, mvp_tool_specs, permission_mode_from_plugin,
-        persist_agent_terminal_state, push_output_block, run_task_packet, AgentInput, AgentJob,
-        GlobalToolRegistry, LaneEventName, LaneFailureClass, ProviderRuntimeClient,
-        SubagentToolExecutor,
+        derive_agent_state, execute_agent_with_spawn, execute_tool, execute_web_fetch_on,
+        final_assistant_text, is_public_ip, maybe_commit_provenance, mvp_tool_specs,
+        permission_mode_from_plugin, persist_agent_terminal_state, push_output_block,
+        run_task_packet, AgentInput, AgentJob, FetchNetwork, GlobalToolRegistry, LaneEventName,
+        LaneFailureClass, ProviderRuntimeClient, SubagentToolExecutor, WebFetchInput,
     };
     use api::OutputContentBlock;
     use runtime::ProviderFallbackConfig;
@@ -6180,6 +6344,16 @@ mod tests {
         );
     }
 
+    fn local_web_fetch(url: String, prompt: &str) -> serde_json::Value {
+        let input = WebFetchInput {
+            url,
+            prompt: prompt.to_string(),
+        };
+        let output = execute_web_fetch_on(&input, FetchNetwork::AllowLocal)
+            .expect("WebFetch should succeed");
+        serde_json::to_value(output).expect("valid json")
+    }
+
     #[test]
     fn web_fetch_returns_prompt_aware_summary() {
         let server = TestServer::spawn(Arc::new(|request_line: &str| {
@@ -6191,33 +6365,74 @@ mod tests {
             )
         }));
 
-        let result = execute_tool(
-            "WebFetch",
-            &json!({
-                "url": format!("http://{}/page", server.addr()),
-                "prompt": "Summarize this page"
-            }),
-        )
-        .expect("WebFetch should succeed");
-
-        let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
+        let output = local_web_fetch(
+            format!("http://{}/page", server.addr()),
+            "Summarize this page",
+        );
         assert_eq!(output["code"], 200);
         let summary = output["result"].as_str().expect("result string");
         assert!(summary.contains("Fetched"));
         assert!(summary.contains("Test Page"));
         assert!(summary.contains("Hello world from local server"));
 
-        let titled = execute_tool(
-            "WebFetch",
-            &json!({
-                "url": format!("http://{}/page", server.addr()),
-                "prompt": "What is the page title?"
-            }),
-        )
-        .expect("WebFetch title query should succeed");
-        let titled_output: serde_json::Value = serde_json::from_str(&titled).expect("valid json");
+        let titled_output = local_web_fetch(
+            format!("http://{}/page", server.addr()),
+            "What is the page title?",
+        );
         let titled_summary = titled_output["result"].as_str().expect("result string");
         assert!(titled_summary.contains("Title: Ignored"));
+    }
+
+    #[test]
+    fn web_fetch_refuses_loopback_and_non_public_destinations() {
+        let server = TestServer::spawn(Arc::new(|_request_line: &str| {
+            HttpResponse::text(200, "OK", "local service response")
+        }));
+
+        for url in [
+            format!("http://{}/plain", server.addr()),
+            format!("http://localhost:{}/plain", server.addr().port()),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "http://[::ffff:127.0.0.1]/".to_string(),
+            "http://2130706433/".to_string(),
+            "file:///etc/passwd".to_string(),
+        ] {
+            let error = execute_tool(
+                "WebFetch",
+                &json!({ "url": url, "prompt": "Show me the content" }),
+            )
+            .expect_err("non-public destination should be refused");
+            assert!(!error.contains("local service response"), "{error}");
+        }
+    }
+
+    #[test]
+    fn web_fetch_public_address_classification() {
+        for blocked in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::",
+        ] {
+            let ip = blocked.parse().expect("valid ip");
+            assert!(!is_public_ip(ip), "{blocked} should not be public");
+        }
+        for allowed in ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"] {
+            let ip = allowed.parse().expect("valid ip");
+            assert!(is_public_ip(ip), "{allowed} should be public");
+        }
     }
 
     #[test]
@@ -6227,16 +6442,10 @@ mod tests {
             HttpResponse::text(200, "OK", "plain text response")
         }));
 
-        let result = execute_tool(
-            "WebFetch",
-            &json!({
-                "url": format!("http://{}/plain", server.addr()),
-                "prompt": "Show me the content"
-            }),
-        )
-        .expect("WebFetch should succeed for text content");
-
-        let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
+        let output = local_web_fetch(
+            format!("http://{}/plain", server.addr()),
+            "Show me the content",
+        );
         assert_eq!(output["url"], format!("http://{}/plain", server.addr()));
         assert!(output["result"]
             .as_str()
