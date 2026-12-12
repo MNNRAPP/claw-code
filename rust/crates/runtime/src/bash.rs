@@ -9,8 +9,8 @@ use tokio::runtime::Builder;
 use tokio::time::timeout;
 
 use crate::sandbox::{
-    build_linux_sandbox_command, resolve_sandbox_status_for_request, FilesystemIsolationMode,
-    SandboxConfig, SandboxStatus,
+    build_linux_sandbox_command, filesystem_isolation_required, resolve_sandbox_status_for_request,
+    FilesystemIsolationMode, LinuxSandboxCommand, SandboxConfig, SandboxStatus,
 };
 use crate::ConfigLoader;
 
@@ -72,7 +72,7 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     let sandbox_status = sandbox_status_for_input(&input, &cwd);
 
     if input.run_in_background.unwrap_or(false) {
-        let mut child = prepare_command(&input.command, &cwd, &sandbox_status, false);
+        let mut child = prepare_command(&input.command, &cwd, &sandbox_status, false)?;
         let child = child
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -107,7 +107,7 @@ async fn execute_bash_async(
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
 ) -> io::Result<BashCommandOutput> {
-    let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true);
+    let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true)?;
 
     let output_result = if let Some(timeout_ms) = input.timeout {
         match timeout(Duration::from_millis(timeout_ms), command.output()).await {
@@ -187,26 +187,23 @@ fn prepare_command(
     cwd: &std::path::Path,
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
-) -> Command {
+) -> io::Result<Command> {
+    let launcher = sandbox_launcher(command, cwd, sandbox_status)?;
     if create_dirs {
         prepare_sandbox_dirs(cwd);
     }
 
-    if let Some(launcher) = build_linux_sandbox_command(command, cwd, sandbox_status) {
+    if let Some(launcher) = launcher {
         let mut prepared = Command::new(launcher.program);
         prepared.args(launcher.args);
         prepared.current_dir(cwd);
         prepared.envs(launcher.env);
-        return prepared;
+        return Ok(prepared);
     }
 
     let mut prepared = Command::new("sh");
     prepared.arg("-lc").arg(command).current_dir(cwd);
-    if sandbox_status.filesystem_active {
-        prepared.env("HOME", cwd.join(".sandbox-home"));
-        prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));
-    }
-    prepared
+    Ok(prepared)
 }
 
 fn prepare_tokio_command(
@@ -214,26 +211,43 @@ fn prepare_tokio_command(
     cwd: &std::path::Path,
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
-) -> TokioCommand {
+) -> io::Result<TokioCommand> {
+    let launcher = sandbox_launcher(command, cwd, sandbox_status)?;
     if create_dirs {
         prepare_sandbox_dirs(cwd);
     }
 
-    if let Some(launcher) = build_linux_sandbox_command(command, cwd, sandbox_status) {
+    if let Some(launcher) = launcher {
         let mut prepared = TokioCommand::new(launcher.program);
         prepared.args(launcher.args);
         prepared.current_dir(cwd);
         prepared.envs(launcher.env);
-        return prepared;
+        return Ok(prepared);
     }
 
     let mut prepared = TokioCommand::new("sh");
     prepared.arg("-lc").arg(command).current_dir(cwd);
-    if sandbox_status.filesystem_active {
-        prepared.env("HOME", cwd.join(".sandbox-home"));
-        prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));
+    Ok(prepared)
+}
+
+fn sandbox_launcher(
+    command: &str,
+    cwd: &std::path::Path,
+    sandbox_status: &SandboxStatus,
+) -> io::Result<Option<LinuxSandboxCommand>> {
+    let launcher = build_linux_sandbox_command(command, cwd, sandbox_status);
+    if filesystem_isolation_required(sandbox_status)
+        && (!sandbox_status.filesystem_active || launcher.is_none())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to run command: filesystem sandbox mode `{}` is enabled but isolation is unavailable on this host; set `filesystemMode` to `off` to run commands without filesystem isolation",
+                sandbox_status.filesystem_mode.as_str()
+            ),
+        ));
     }
-    prepared
+    Ok(launcher)
 }
 
 fn prepare_sandbox_dirs(cwd: &std::path::Path) {

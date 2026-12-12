@@ -163,9 +163,18 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     let container = detect_container_environment();
     let namespace_supported = cfg!(target_os = "linux") && unshare_user_namespace_works();
     let network_supported = namespace_supported;
-    let filesystem_active =
+    let filesystem_requested =
         request.enabled && request.filesystem_mode != FilesystemIsolationMode::Off;
+    let filesystem_active =
+        filesystem_requested && namespace_supported && filesystem_isolation_works();
     let mut fallback_reasons = Vec::new();
+
+    if filesystem_requested && !filesystem_active {
+        fallback_reasons.push(
+            "filesystem isolation unavailable (requires Linux with `unshare`, `mount` and `pivot_root`); shell commands are refused until `filesystemMode` is set to `off`"
+                .to_string(),
+        );
+    }
 
     if request.enabled && request.namespace_restrictions && !namespace_supported {
         fallback_reasons
@@ -185,7 +194,8 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
 
     let active = request.enabled
         && (!request.namespace_restrictions || namespace_supported)
-        && (!request.network_isolation || network_supported);
+        && (!request.network_isolation || network_supported)
+        && (!filesystem_requested || filesystem_active);
 
     let allowed_mounts = normalize_mounts(&request.allowed_mounts, cwd);
 
@@ -215,7 +225,7 @@ pub fn build_linux_sandbox_command(
 ) -> Option<LinuxSandboxCommand> {
     if !cfg!(target_os = "linux")
         || !status.enabled
-        || (!status.namespace_active && !status.network_active)
+        || (!status.namespace_active && !status.network_active && !status.filesystem_active)
     {
         return None;
     }
@@ -232,9 +242,31 @@ pub fn build_linux_sandbox_command(
     if status.network_active {
         args.push("--net".to_string());
     }
-    args.push("sh".to_string());
-    args.push("-lc".to_string());
-    args.push(command.to_string());
+    if status.filesystem_active {
+        let workspace = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        args.extend([
+            "sh".to_string(),
+            "-c".to_string(),
+            FILESYSTEM_ISOLATION_SCRIPT.to_string(),
+            "claw-sandbox".to_string(),
+            workspace.join(".sandbox-root").display().to_string(),
+            workspace.display().to_string(),
+            command.to_string(),
+        ]);
+        if status.filesystem_mode == FilesystemIsolationMode::AllowList {
+            args.extend(
+                status
+                    .allowed_mounts
+                    .iter()
+                    .filter_map(|mount| fs::canonicalize(mount).ok())
+                    .map(|mount| mount.display().to_string()),
+            );
+        }
+    } else {
+        args.push("sh".to_string());
+        args.push("-lc".to_string());
+        args.push(command.to_string());
+    }
 
     let sandbox_home = cwd.join(".sandbox-home");
     let sandbox_tmp = cwd.join(".sandbox-tmp");
@@ -260,6 +292,64 @@ pub fn build_linux_sandbox_command(
         env,
     })
 }
+
+/// Returns true when the request asks for filesystem isolation, in which case a
+/// command must only run through the launcher from `build_linux_sandbox_command`.
+#[must_use]
+pub fn filesystem_isolation_required(status: &SandboxStatus) -> bool {
+    status.enabled && status.filesystem_mode != FilesystemIsolationMode::Off
+}
+
+// Runs inside the new user and mount namespaces. Builds a tmpfs root holding
+// only system directories, a private /tmp, the workspace and any allow-listed
+// paths, then pivots into it and detaches the host root so nothing else stays
+// reachable. `chroot` is not enough here: the shell is root inside its user
+// namespace and could chroot back out. Any failure exits before the command runs.
+const FILESYSTEM_ISOLATION_SCRIPT: &str = r#"set -eu
+export PATH="${PATH:-/usr/bin:/bin}:/usr/sbin:/sbin:/usr/bin:/bin"
+root=$1
+workspace=$2
+command=$3
+shift 3
+fail() { echo "claw sandbox: filesystem isolation setup failed: $1" >&2; exit 125; }
+bind_into_root() {
+  if [ -d "$1" ]; then
+    mkdir -p "$root$1"
+  else
+    mkdir -p "$root$(dirname "$1")"
+    : > "$root$1"
+  fi
+  mount $2 "$1" "$root$1" || fail "cannot mount $1"
+}
+mount --make-rprivate / || fail "cannot make mounts private"
+mkdir -p "$root"
+mount -t tmpfs -o mode=0755 claw-sandbox-root "$root" || fail "cannot create sandbox root"
+for dir in /usr /bin /sbin /lib /lib32 /lib64 /libx32 /etc /run/systemd/resolve; do
+  if [ -L "$dir" ]; then
+    mkdir -p "$root$(dirname "$dir")"
+    ln -s "$(readlink "$dir")" "$root$dir"
+  elif [ -d "$dir" ]; then
+    bind_into_root "$dir" --rbind
+    mount -o remount,bind,ro "$root$dir" 2>/dev/null || true
+  fi
+done
+mkdir -p "$root/dev" "$root/proc" "$root/tmp"
+mount --rbind /dev "$root/dev" || fail "cannot mount /dev"
+mount -t proc proc "$root/proc" 2>/dev/null || true
+mount -t tmpfs -o mode=1777 claw-sandbox-tmp "$root/tmp" || fail "cannot create private /tmp"
+bind_into_root "$workspace" --bind
+for path in "$@"; do
+  if [ -e "$path" ]; then bind_into_root "$path" --bind; fi
+done
+mkdir "$root/.old-root"
+cd "$root"
+pivot_root . .old-root || fail "pivot_root failed"
+cd /
+umount -l /.old-root || fail "cannot detach host root"
+rmdir /.old-root
+cd "$workspace" || fail "workspace unavailable"
+exec sh -lc "$command"
+"#;
 
 fn normalize_mounts(mounts: &[String], cwd: &Path) -> Vec<String> {
     let cwd = cwd.to_path_buf();
@@ -300,6 +390,38 @@ fn unshare_user_namespace_works() -> bool {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+    })
+}
+
+/// Runs the full filesystem isolation setup once against a scratch workspace so
+/// that `filesystem_active` is only reported when the mounts actually work here.
+fn filesystem_isolation_works() -> bool {
+    use std::sync::OnceLock;
+    static RESULT: OnceLock<bool> = OnceLock::new();
+    *RESULT.get_or_init(|| {
+        let probe = env::temp_dir().join(format!("claw-sandbox-probe-{}", std::process::id()));
+        if fs::create_dir_all(&probe).is_err() {
+            return false;
+        }
+        let status = SandboxStatus {
+            enabled: true,
+            filesystem_mode: FilesystemIsolationMode::WorkspaceOnly,
+            filesystem_active: true,
+            ..SandboxStatus::default()
+        };
+        let works = build_linux_sandbox_command("true", &probe, &status).is_some_and(|launcher| {
+            std::process::Command::new(launcher.program)
+                .args(launcher.args)
+                .envs(launcher.env)
+                .current_dir(&probe)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        let _ = fs::remove_dir_all(&probe);
+        works
     })
 }
 
