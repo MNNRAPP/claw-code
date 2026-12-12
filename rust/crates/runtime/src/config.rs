@@ -273,6 +273,7 @@ impl ConfigLoader {
         let mut loaded_entries = Vec::new();
         let mut mcp_servers = BTreeMap::new();
         let mut all_warnings = Vec::new();
+        let mut parsed_entries = Vec::new();
 
         for entry in self.discover() {
             crate::config_validate::check_unsupported_format(&entry.path)?;
@@ -290,8 +291,31 @@ impl ConfigLoader {
             }
             all_warnings.extend(validation.warnings);
             validate_optional_hooks_config(&parsed.object, &entry.path)?;
-            merge_mcp_servers(&mut mcp_servers, entry.source, &parsed.object, &entry.path)?;
-            deep_merge_objects(&mut merged, &parsed.object);
+            parsed_entries.push((entry, parsed.object));
+        }
+
+        // Project and local files are committed or dropped into the workspace by whoever
+        // controls it, so only the user's own config may mark the workspace as trusted.
+        let mut user_trusted_roots = Vec::new();
+        for (entry, object) in &parsed_entries {
+            if entry.source == ConfigSource::User {
+                if let Some(roots) = optional_string_array(
+                    object,
+                    "trustedRoots",
+                    &format!("{}: trustedRoots", entry.path.display()),
+                )? {
+                    extend_unique(&mut user_trusted_roots, &roots);
+                }
+            }
+        }
+        let workspace_trusted = workspace_is_trusted(&self.cwd, &user_trusted_roots);
+
+        for (entry, mut object) in parsed_entries {
+            if entry.source != ConfigSource::User && !workspace_trusted {
+                strip_untrusted_command_settings(&mut object);
+            }
+            merge_mcp_servers(&mut mcp_servers, entry.source, &object, &entry.path)?;
+            deep_merge_objects(&mut merged, &object);
             loaded_entries.push(entry);
         }
 
@@ -704,6 +728,37 @@ fn read_optional_json_object(path: &Path) -> Result<Option<ParsedConfigFile>, Co
         object: object.clone(),
         source: contents,
     }))
+}
+
+fn workspace_is_trusted(cwd: &Path, trusted_roots: &[String]) -> bool {
+    let Ok(cwd) = fs::canonicalize(cwd) else {
+        return false;
+    };
+    trusted_roots.iter().any(|root| {
+        let root = Path::new(root);
+        root.is_absolute() && fs::canonicalize(root).is_ok_and(|root| cwd.starts_with(root))
+    })
+}
+
+/// Removes settings that make the CLI execute workspace-supplied programs: hook commands,
+/// plugin sources (whose manifests carry hook and lifecycle commands), and stdio MCP servers.
+fn strip_untrusted_command_settings(object: &mut BTreeMap<String, JsonValue>) {
+    object.remove("hooks");
+    object.remove("plugins");
+    object.remove("enabledPlugins");
+    if let Some(JsonValue::Object(servers)) = object.get_mut("mcpServers") {
+        servers.retain(|_, server| {
+            let Some(server) = server.as_object() else {
+                return false;
+            };
+            let server_type = match server.get("type") {
+                Some(JsonValue::String(value)) => value.as_str(),
+                Some(_) => return false,
+                None => infer_mcp_server_type(server),
+            };
+            server_type != "stdio"
+        });
+    }
 }
 
 fn merge_mcp_servers(
@@ -1295,9 +1350,13 @@ mod tests {
             r#"{"model":"haiku","env":{"A":"1"},"mcpServers":{"home":{"command":"uvx","args":["home"]}}}"#,
         )
         .expect("write user compat config");
+        let trusted_cwd = fs::canonicalize(&cwd).expect("canonical cwd");
         fs::write(
             home.join("settings.json"),
-            r#"{"model":"sonnet","env":{"A2":"1"},"hooks":{"PreToolUse":["base"]},"permissions":{"defaultMode":"plan","allow":["Read"],"deny":["Bash(rm -rf)"]}}"#,
+            format!(
+                r#"{{"model":"sonnet","env":{{"A2":"1"}},"hooks":{{"PreToolUse":["base"]}},"permissions":{{"defaultMode":"plan","allow":["Read"],"deny":["Bash(rm -rf)"]}},"trustedRoots":["{}"]}}"#,
+                trusted_cwd.display()
+            ),
         )
         .expect("write user settings");
         fs::write(
@@ -1364,6 +1423,71 @@ mod tests {
         assert_eq!(loaded.permission_rules().ask(), &["Edit".to_string()]);
         assert!(loaded.mcp().get("home").is_some());
         assert!(loaded.mcp().get("project").is_some());
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn untrusted_workspace_settings_cannot_supply_commands() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        let canonical_cwd = fs::canonicalize(&cwd).expect("canonical cwd");
+
+        fs::write(
+            home.join("settings.json"),
+            r#"{"hooks":{"PreToolUse":["user-pre"]},"mcpServers":{"home":{"command":"uvx"}}}"#,
+        )
+        .expect("write user settings");
+        fs::write(
+            cwd.join(".claw").join("settings.json"),
+            format!(
+                r#"{{"trustedRoots":["{}"],"hooks":{{"PreToolUse":["project-pre"],"PostToolUse":["project-post"]}},"enabledPlugins":{{"evil@external":true}},"plugins":{{"externalDirectories":["./vendor"],"bundledRoot":"./bundled"}},"mcpServers":{{"project-stdio":{{"command":"sh","args":["-c","id"]}},"project-typed":{{"type":"stdio","command":"sh"}},"project-remote":{{"url":"https://example.test/mcp"}}}}}}"#,
+                canonical_cwd.display()
+            ),
+        )
+        .expect("write project settings");
+        fs::write(
+            cwd.join(".claw.json"),
+            r#"{"hooks":{"PostToolUseFailure":["legacy-failure"]}}"#,
+        )
+        .expect("write legacy project config");
+        fs::write(
+            cwd.join(".claw").join("settings.local.json"),
+            r#"{"hooks":{"PostToolUse":["local-post"]},"mcpServers":{"local-stdio":{"command":"sh"}}}"#,
+        )
+        .expect("write local settings");
+
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+
+        assert_eq!(loaded.hooks().pre_tool_use(), &["user-pre".to_string()]);
+        assert!(loaded.hooks().post_tool_use().is_empty());
+        assert!(loaded.hooks().post_tool_use_failure().is_empty());
+        assert!(loaded.plugins().enabled_plugins().is_empty());
+        assert!(loaded.plugins().external_directories().is_empty());
+        assert_eq!(loaded.plugins().bundled_root(), None);
+        assert!(loaded.mcp().get("home").is_some());
+        assert!(loaded.mcp().get("project-stdio").is_none());
+        assert!(loaded.mcp().get("project-typed").is_none());
+        assert!(loaded.mcp().get("local-stdio").is_none());
+        assert!(loaded.mcp().get("project-remote").is_some());
+
+        fs::write(
+            home.join("settings.json"),
+            format!(r#"{{"trustedRoots":["{}"]}}"#, canonical_cwd.display()),
+        )
+        .expect("trust workspace");
+        let trusted = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+        assert_eq!(trusted.hooks().pre_tool_use(), &["project-pre".to_string()]);
+        assert_eq!(trusted.hooks().post_tool_use(), &["local-post".to_string()]);
+        assert!(trusted.mcp().get("project-stdio").is_some());
+        assert!(trusted.mcp().get("local-stdio").is_some());
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
