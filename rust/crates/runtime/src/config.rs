@@ -90,6 +90,7 @@ pub struct RuntimePermissionRuleConfig {
     allow: Vec<String>,
     deny: Vec<String>,
     ask: Vec<String>,
+    project_allow: Vec<String>,
 }
 
 /// Collection of configured MCP servers after scope-aware merging.
@@ -273,8 +274,20 @@ impl ConfigLoader {
         let mut loaded_entries = Vec::new();
         let mut mcp_servers = BTreeMap::new();
         let mut all_warnings = Vec::new();
+        let mut user_allow = Vec::new();
+        let mut project_allow = Vec::new();
+        let mut ignored_notices = Vec::new();
+
+        let project_root = canonical_or_absolute(&self.cwd);
+        let project_trusted = self.project_is_trusted(&project_root);
+        let mut user_paths = Vec::new();
 
         for entry in self.discover() {
+            if entry.source == ConfigSource::User {
+                user_paths.push(canonical_or_absolute(&entry.path));
+            } else if user_paths.contains(&canonical_or_absolute(&entry.path)) {
+                continue;
+            }
             crate::config_validate::check_unsupported_format(&entry.path)?;
             let Some(parsed) = read_optional_json_object(&entry.path)? else {
                 continue;
@@ -290,13 +303,38 @@ impl ConfigLoader {
             }
             all_warnings.extend(validation.warnings);
             validate_optional_hooks_config(&parsed.object, &entry.path)?;
-            merge_mcp_servers(&mut mcp_servers, entry.source, &parsed.object, &entry.path)?;
-            deep_merge_objects(&mut merged, &parsed.object);
+
+            let mut object = parsed.object;
+            let from_project = entry.source != ConfigSource::User || entry.path.is_relative();
+            if from_project && !project_trusted {
+                let ignored = strip_untrusted_project_settings(&mut object);
+                if !ignored.is_empty() {
+                    ignored_notices.push(format!(
+                        "ignoring {} from {} because {} is not a trusted project; add it to {} to apply them",
+                        ignored.join(", "),
+                        entry.path.display(),
+                        project_root.display(),
+                        self.config_home.join(TRUSTED_PROJECTS_FILE).display(),
+                    ));
+                }
+            }
+            let allow_rules = permission_allow_rules(&object, &entry.path)?;
+            if from_project {
+                extend_unique(&mut project_allow, &allow_rules);
+            } else {
+                extend_unique(&mut user_allow, &allow_rules);
+            }
+
+            merge_mcp_servers(&mut mcp_servers, entry.source, &object, &entry.path)?;
+            deep_merge_objects(&mut merged, &object);
             loaded_entries.push(entry);
         }
 
         for warning in &all_warnings {
             eprintln!("warning: {warning}");
+        }
+        for notice in &ignored_notices {
+            eprintln!("warning: {notice}");
         }
 
         let merged_value = JsonValue::Object(merged.clone());
@@ -311,7 +349,16 @@ impl ConfigLoader {
             model: parse_optional_model(&merged_value),
             aliases: parse_optional_aliases(&merged_value)?,
             permission_mode: parse_optional_permission_mode(&merged_value)?,
-            permission_rules: parse_optional_permission_rules(&merged_value)?,
+            permission_rules: {
+                let rules = parse_optional_permission_rules(&merged_value)?;
+                let project_only = rules
+                    .allow()
+                    .iter()
+                    .filter(|rule| project_allow.contains(rule) && !user_allow.contains(rule))
+                    .cloned()
+                    .collect();
+                rules.with_project_allow(project_only)
+            },
             sandbox: parse_optional_sandbox_config(&merged_value)?,
             provider_fallbacks: parse_optional_provider_fallbacks(&merged_value)?,
             trusted_roots: parse_optional_trusted_roots(&merged_value)?,
@@ -323,6 +370,109 @@ impl ConfigLoader {
             feature_config,
         })
     }
+
+    /// A project is trusted only when `{config_home}/trusted-projects.json`
+    /// lists its canonical directory and that config home lives outside the
+    /// project, so a checkout can never vouch for itself.
+    fn project_is_trusted(&self, project_root: &Path) -> bool {
+        // A relative config home (no HOME or CLAW_CONFIG_HOME) resolves inside
+        // whatever directory claw runs in, i.e. the checkout itself.
+        if !self.config_home.is_absolute() {
+            return false;
+        }
+        let trust_path = self.config_home.join(TRUSTED_PROJECTS_FILE);
+        let Ok(contents) = fs::read_to_string(&trust_path) else {
+            return false;
+        };
+        let Ok(parsed) = JsonValue::parse(&contents) else {
+            return false;
+        };
+        let Some(projects) = parsed
+            .as_object()
+            .and_then(|object| object.get("projects"))
+            .and_then(JsonValue::as_array)
+        else {
+            return false;
+        };
+        projects
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .any(|path| path == project_root || canonical_or_absolute(&path) == project_root)
+    }
+}
+
+/// File under the user's config home that records trusted project directories.
+pub const TRUSTED_PROJECTS_FILE: &str = "trusted-projects.json";
+
+/// Top-level keys that can run commands, widen access, or redirect credentials.
+/// Project and local settings files may only set them once the project is
+/// trusted.
+const UNTRUSTED_PROJECT_KEYS: &[&str] = &[
+    "hooks",
+    "mcpServers",
+    "oauth",
+    "enabledPlugins",
+    "plugins",
+    "sandbox",
+    "permissionMode",
+    "env",
+    "trustedRoots",
+];
+
+const UNTRUSTED_PROJECT_PERMISSION_KEYS: &[&str] = &["allow", "defaultMode"];
+
+fn strip_untrusted_project_settings(object: &mut BTreeMap<String, JsonValue>) -> Vec<String> {
+    let mut ignored = Vec::new();
+    for key in UNTRUSTED_PROJECT_KEYS {
+        if object.remove(*key).is_some() {
+            ignored.push((*key).to_string());
+        }
+    }
+    let mut drop_permissions = false;
+    if let Some(permissions) = object.get_mut("permissions") {
+        match permissions {
+            JsonValue::Object(permissions) => {
+                for key in UNTRUSTED_PROJECT_PERMISSION_KEYS {
+                    if permissions.remove(*key).is_some() {
+                        ignored.push(format!("permissions.{key}"));
+                    }
+                }
+            }
+            _ => drop_permissions = true,
+        }
+    }
+    if drop_permissions {
+        object.remove("permissions");
+        ignored.push(String::from("permissions"));
+    }
+    ignored
+}
+
+fn permission_allow_rules(
+    object: &BTreeMap<String, JsonValue>,
+    path: &Path,
+) -> Result<Vec<String>, ConfigError> {
+    let Some(permissions) = object.get("permissions").and_then(JsonValue::as_object) else {
+        return Ok(Vec::new());
+    };
+    Ok(optional_string_array(
+        permissions,
+        "allow",
+        &format!("{}: permissions", path.display()),
+    )?
+    .unwrap_or_default())
+}
+
+fn canonical_or_absolute(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
 }
 
 impl RuntimeConfig {
@@ -613,12 +763,31 @@ impl RuntimeHookConfig {
 impl RuntimePermissionRuleConfig {
     #[must_use]
     pub fn new(allow: Vec<String>, deny: Vec<String>, ask: Vec<String>) -> Self {
-        Self { allow, deny, ask }
+        Self {
+            allow,
+            deny,
+            ask,
+            project_allow: Vec::new(),
+        }
+    }
+
+    /// Marks allow rules that only a project or local settings file granted.
+    #[must_use]
+    pub fn with_project_allow(mut self, project_allow: Vec<String>) -> Self {
+        self.project_allow = project_allow;
+        self
     }
 
     #[must_use]
     pub fn allow(&self) -> &[String] {
         &self.allow
+    }
+
+    /// Allow rules granted only by project or local settings files. These never
+    /// widen an explicit read-only permission mode.
+    #[must_use]
+    pub fn project_allow(&self) -> &[String] {
+        &self.project_allow
     }
 
     #[must_use]
@@ -794,6 +963,7 @@ fn parse_optional_permission_rules(
             .unwrap_or_default(),
         ask: optional_string_array(permissions, "ask", "merged settings.permissions")?
             .unwrap_or_default(),
+        project_allow: Vec::new(),
     })
 }
 
@@ -1261,6 +1431,15 @@ mod tests {
         std::env::temp_dir().join(format!("runtime-config-{nanos}"))
     }
 
+    fn trust_project(config_home: &std::path::Path, project: &std::path::Path) {
+        let canonical = fs::canonicalize(project).expect("project should canonicalize");
+        fs::write(
+            config_home.join(super::TRUSTED_PROJECTS_FILE),
+            format!(r#"{{"projects":["{}"]}}"#, canonical.display()),
+        )
+        .expect("write trust record");
+    }
+
     #[test]
     fn rejects_non_object_settings_files() {
         let root = temp_dir();
@@ -1289,6 +1468,7 @@ mod tests {
         let home = root.join("home").join(".claw");
         fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
         fs::create_dir_all(&home).expect("home config dir");
+        trust_project(&home, &cwd);
 
         fs::write(
             home.parent().expect("home parent").join(".claw.json"),
@@ -1375,6 +1555,7 @@ mod tests {
         let home = root.join("home").join(".claw");
         fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
         fs::create_dir_all(&home).expect("home config dir");
+        trust_project(&home, &cwd);
 
         fs::write(
             cwd.join(".claw").join("settings.local.json"),
@@ -1520,6 +1701,7 @@ mod tests {
         let home = root.join("home").join(".claw");
         fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
         fs::create_dir_all(&home).expect("home config dir");
+        trust_project(&home, &cwd);
 
         fs::write(
             home.join("settings.json"),

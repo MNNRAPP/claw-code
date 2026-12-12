@@ -795,6 +795,16 @@ mod tests {
             r#"{"permissionMode":"acceptEdits"}"#,
         )
         .expect("write settings");
+        fs::create_dir_all(root.join("missing-home")).expect("config home");
+        fs::write(
+            root.join("missing-home")
+                .join(crate::config::TRUSTED_PROJECTS_FILE),
+            format!(
+                r#"{{"projects":["{}"]}}"#,
+                fs::canonicalize(&root).expect("canonical root").display()
+            ),
+        )
+        .expect("write trust record");
 
         let _guard = env_lock();
         ensure_valid_cwd();
@@ -838,6 +848,16 @@ mod tests {
             r#"{"permissionMode":"acceptEdits"}"#,
         )
         .expect("write settings");
+        fs::create_dir_all(root.join("missing-home")).expect("config home");
+        fs::write(
+            root.join("missing-home")
+                .join(crate::config::TRUSTED_PROJECTS_FILE),
+            format!(
+                r#"{{"projects":["{}"]}}"#,
+                fs::canonicalize(&root).expect("canonical root").display()
+            ),
+        )
+        .expect("write trust record");
 
         let project_context =
             ProjectContext::discover(&root, "2026-03-31").expect("context should load");
