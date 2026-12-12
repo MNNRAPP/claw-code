@@ -28,17 +28,9 @@ fn is_binary_file(path: &Path) -> io::Result<bool> {
 /// Validate that a resolved path stays within the given workspace root.
 /// Returns the canonical path on success, or an error if the path escapes
 /// the workspace boundary (e.g. via `../` traversal or symlink).
-#[allow(dead_code)]
 fn validate_workspace_boundary(resolved: &Path, workspace_root: &Path) -> io::Result<()> {
     if !resolved.starts_with(workspace_root) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "path {} escapes workspace boundary {}",
-                resolved.display(),
-                workspace_root.display()
-            ),
-        ));
+        return Err(escape_error(resolved, workspace_root));
     }
     Ok(())
 }
@@ -582,22 +574,50 @@ pub fn read_file_in_workspace(
 }
 
 /// Write a file with workspace boundary enforcement.
-#[allow(dead_code)]
+///
+/// The target is opened once after its location is checked, and the contents
+/// are written through that handle, so a path that is re-pointed after the
+/// check is never followed. Missing parent directories are only created once
+/// their nearest existing ancestor is known to be inside the workspace.
 pub fn write_file_in_workspace(
     path: &str,
     content: &str,
     workspace_root: &Path,
 ) -> io::Result<WriteFileOutput> {
-    let absolute_path = normalize_path_allow_missing(path)?;
-    let canonical_root = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
-    validate_workspace_boundary(&absolute_path, &canonical_root)?;
-    write_file(path, content)
+    if content.len() > MAX_WRITE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "content is too large ({} bytes, max {} bytes)",
+                content.len(),
+                MAX_WRITE_SIZE
+            ),
+        ));
+    }
+
+    let mut file = open_file_in_workspace(path, workspace_root, true)?;
+    let original_file = if file.created() {
+        None
+    } else {
+        file.read_to_string().ok()
+    };
+    file.replace_contents(content)?;
+
+    Ok(WriteFileOutput {
+        kind: if original_file.is_some() {
+            String::from("update")
+        } else {
+            String::from("create")
+        },
+        file_path: file.path().to_string_lossy().into_owned(),
+        content: content.to_owned(),
+        structured_patch: make_patch(original_file.as_deref().unwrap_or(""), content),
+        original_file,
+        git_diff: None,
+    })
 }
 
 /// Edit a file with workspace boundary enforcement.
-#[allow(dead_code)]
 pub fn edit_file_in_workspace(
     path: &str,
     old_string: &str,
@@ -605,12 +625,243 @@ pub fn edit_file_in_workspace(
     replace_all: bool,
     workspace_root: &Path,
 ) -> io::Result<EditFileOutput> {
-    let absolute_path = normalize_path(path)?;
-    let canonical_root = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
-    validate_workspace_boundary(&absolute_path, &canonical_root)?;
-    edit_file(path, old_string, new_string, replace_all)
+    let mut file = open_file_in_workspace(path, workspace_root, false)?;
+    let original_file = file.read_to_string()?;
+    if old_string == new_string {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "old_string and new_string must differ",
+        ));
+    }
+    if !original_file.contains(old_string) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "old_string not found in file",
+        ));
+    }
+
+    let updated = if replace_all {
+        original_file.replace(old_string, new_string)
+    } else {
+        original_file.replacen(old_string, new_string, 1)
+    };
+    file.replace_contents(&updated)?;
+
+    Ok(EditFileOutput {
+        file_path: file.path().to_string_lossy().into_owned(),
+        old_string: old_string.to_owned(),
+        new_string: new_string.to_owned(),
+        original_file: original_file.clone(),
+        structured_patch: make_patch(&original_file, &updated),
+        user_modified: false,
+        replace_all,
+        git_diff: None,
+    })
+}
+
+/// A regular file inside the workspace, opened after its location was
+/// checked. Reads and writes go through the bound handle only.
+#[derive(Debug)]
+pub struct WorkspaceFile {
+    file: fs::File,
+    path: PathBuf,
+    created: bool,
+}
+
+impl WorkspaceFile {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn created(&self) -> bool {
+        self.created
+    }
+
+    pub fn read_to_string(&mut self) -> io::Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut contents = String::new();
+        self.file.read_to_string(&mut contents)?;
+        Ok(contents)
+    }
+
+    pub fn replace_contents(&mut self, contents: &str) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(contents.as_bytes())?;
+        self.file.flush()
+    }
+}
+
+/// Open `path` for reading and in-place replacement, refusing any location
+/// whose resolved form is outside `workspace_root`.
+///
+/// Relative paths resolve against the workspace root. Symlinks are followed
+/// only when their target stays inside the workspace, and the final open does
+/// not follow symlinks, so swapping the path for a link after the check fails
+/// instead of writing elsewhere. Nothing is created or truncated before the
+/// opened file is confirmed to be the one that was checked.
+pub fn open_file_in_workspace(
+    path: &str,
+    workspace_root: &Path,
+    create: bool,
+) -> io::Result<WorkspaceFile> {
+    let root = workspace_root.canonicalize()?;
+    let requested = Path::new(path);
+    let lexical = lexically_normalize(&if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    });
+    let relative = lexical
+        .strip_prefix(&root)
+        .or_else(|_| lexical.strip_prefix(lexically_normalize(workspace_root)))
+        .map_err(|_| escape_error(&lexical, &root))?
+        .to_path_buf();
+    let Some(file_name) = relative.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {path} does not name a file inside the workspace"),
+        ));
+    };
+
+    let parent = resolve_workspace_dir(&root, relative.parent().unwrap_or(Path::new("")), create)?;
+    let mut target = parent.join(file_name);
+    if fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        let resolved = target.canonicalize()?;
+        validate_workspace_boundary(&resolved, &root)?;
+        target = resolved;
+    }
+
+    let (file, created) = match open_no_follow(&target, false) {
+        Ok(file) => (file, false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+            (open_no_follow(&target, true)?, true)
+        }
+        Err(error) => return Err(error),
+    };
+    verify_opened_file(&file, &target, &root)?;
+
+    Ok(WorkspaceFile {
+        file,
+        path: target,
+        created,
+    })
+}
+
+fn escape_error(path: &Path, root: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "path {} escapes workspace boundary {}",
+            path.display(),
+            root.display()
+        ),
+    )
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Walk `relative` from the canonical `root`, returning a canonical directory
+/// inside the workspace. Missing directories are created one level at a time.
+fn resolve_workspace_dir(root: &Path, relative: &Path, create: bool) -> io::Result<PathBuf> {
+    let mut dir = root.to_path_buf();
+    for name in relative {
+        let next = dir.join(name);
+        match fs::symlink_metadata(&next) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let resolved = next.canonicalize()?;
+                validate_workspace_boundary(&resolved, root)?;
+                if !resolved.is_dir() {
+                    return Err(not_a_directory(&next));
+                }
+                dir = resolved;
+            }
+            Ok(metadata) if metadata.is_dir() => dir = next,
+            Ok(_) => return Err(not_a_directory(&next)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+                match fs::create_dir(&next) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        if !fs::symlink_metadata(&next)?.is_dir() {
+                            return Err(not_a_directory(&next));
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+                dir = next;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(dir)
+}
+
+fn not_a_directory(path: &Path) -> io::Error {
+    io::Error::other(format!("{} is not a directory", path.display()))
+}
+
+fn open_no_follow(path: &Path, create_new: bool) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    if create_new {
+        options.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Confirm the opened handle is a regular file that is still reachable at
+/// `target`, and that `target` still resolves inside the workspace.
+fn verify_opened_file(file: &fs::File, target: &Path, root: &Path) -> io::Result<()> {
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", target.display()),
+        ));
+    }
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(escape_error(target, root));
+    };
+    let parent = parent.canonicalize()?;
+    validate_workspace_boundary(&parent, root)?;
+    let current = fs::symlink_metadata(parent.join(name))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if current.dev() != opened.dev() || current.ino() != opened.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} changed while it was being opened", target.display()),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    if !current.is_file() {
+        return Err(escape_error(target, root));
+    }
+    Ok(())
 }
 
 /// Check whether a path is a symlink that resolves outside the workspace.
