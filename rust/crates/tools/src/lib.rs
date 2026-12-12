@@ -5571,17 +5571,36 @@ mod tests {
         let tmp_root = std::env::temp_dir().to_str().expect("utf-8").to_string();
         let settings = format!("{{\"trustedRoots\": [\"{tmp_root}\"]}}");
         fs::write(claw_dir.join("settings.json"), settings).expect("write settings");
+        let config_home = temp_path("config-trust-home");
+        fs::create_dir_all(&config_home).expect("create config home");
+        fs::write(
+            config_home.join("trusted-projects.json"),
+            json!({ "projects": [fs::canonicalize(&worktree).expect("canonical worktree")] })
+                .to_string(),
+        )
+        .expect("write trust record");
 
         // WorkerCreate with no per-call trusted_roots — config should supply them
         let cwd = worktree.to_str().expect("valid utf-8").to_string();
-        let created = execute_tool(
-            "WorkerCreate",
-            &json!({
-                "cwd": cwd
-                // trusted_roots intentionally omitted
-            }),
-        )
-        .expect("WorkerCreate should succeed");
+        let created = {
+            let _guard = env_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+            std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+            let created = execute_tool(
+                "WorkerCreate",
+                &json!({
+                    "cwd": cwd
+                    // trusted_roots intentionally omitted
+                }),
+            );
+            match original_config_home {
+                Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+                None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            }
+            created.expect("WorkerCreate should succeed")
+        };
         let output: serde_json::Value = serde_json::from_str(&created).expect("json");
 
         // worktree is under /tmp, so config roots auto-resolve trust
@@ -5591,6 +5610,7 @@ mod tests {
         );
 
         fs::remove_dir_all(&worktree).ok();
+        fs::remove_dir_all(&config_home).ok();
     }
 
     #[test]

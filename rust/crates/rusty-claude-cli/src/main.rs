@@ -8852,6 +8852,14 @@ mod tests {
             r#"{"permissionMode":"acceptEdits"}"#,
         )
         .expect("project config should write");
+        std::fs::write(
+            config_home.join("trusted-projects.json"),
+            serde_json::json!({
+                "projects": [cwd.canonicalize().expect("project dir should canonicalize")]
+            })
+            .to_string(),
+        )
+        .expect("trust record should write");
 
         let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
         let original_permission_mode = std::env::var("RUSTY_CLAUDE_PERMISSION_MODE").ok();

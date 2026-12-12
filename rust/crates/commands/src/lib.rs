@@ -5242,6 +5242,16 @@ mod tests {
         fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
         fs::create_dir_all(&config_home).expect("config home");
         fs::write(
+            config_home.join("trusted-projects.json"),
+            format!(
+                r#"{{"projects":["{}"]}}"#,
+                fs::canonicalize(&workspace)
+                    .expect("canonical workspace")
+                    .display()
+            ),
+        )
+        .expect("write trust record");
+        fs::write(
             workspace.join(".claw").join("settings.json"),
             r#"{
               "mcpServers": {
@@ -5318,6 +5328,16 @@ mod tests {
         let config_home = temp_dir("mcp-json-home");
         fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
         fs::create_dir_all(&config_home).expect("config home");
+        fs::write(
+            config_home.join("trusted-projects.json"),
+            format!(
+                r#"{{"projects":["{}"]}}"#,
+                fs::canonicalize(&workspace)
+                    .expect("canonical workspace")
+                    .display()
+            ),
+        )
+        .expect("write trust record");
         fs::write(
             workspace.join(".claw").join("settings.json"),
             r#"{

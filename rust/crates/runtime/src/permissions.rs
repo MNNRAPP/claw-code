@@ -100,6 +100,8 @@ pub struct PermissionPolicy {
     active_mode: PermissionMode,
     tool_requirements: BTreeMap<String, PermissionMode>,
     allow_rules: Vec<PermissionRule>,
+    /// Allow rules from project settings; ignored while the mode is read-only.
+    project_allow_rules: Vec<PermissionRule>,
     deny_rules: Vec<PermissionRule>,
     ask_rules: Vec<PermissionRule>,
 }
@@ -111,6 +113,7 @@ impl PermissionPolicy {
             active_mode,
             tool_requirements: BTreeMap::new(),
             allow_rules: Vec::new(),
+            project_allow_rules: Vec::new(),
             deny_rules: Vec::new(),
             ask_rules: Vec::new(),
         }
@@ -131,6 +134,12 @@ impl PermissionPolicy {
     pub fn with_permission_rules(mut self, config: &RuntimePermissionRuleConfig) -> Self {
         self.allow_rules = config
             .allow()
+            .iter()
+            .filter(|rule| !config.project_allow().contains(rule))
+            .map(|rule| PermissionRule::parse(rule))
+            .collect();
+        self.project_allow_rules = config
+            .project_allow()
             .iter()
             .map(|rule| PermissionRule::parse(rule))
             .collect();
@@ -191,7 +200,14 @@ impl PermissionPolicy {
         let current_mode = self.active_mode();
         let required_mode = self.required_mode_for(tool_name);
         let ask_rule = Self::find_matching_rule(&self.ask_rules, tool_name, input);
-        let allow_rule = Self::find_matching_rule(&self.allow_rules, tool_name, input);
+        let allow_rule =
+            Self::find_matching_rule(&self.allow_rules, tool_name, input).or_else(|| {
+                if current_mode == PermissionMode::ReadOnly {
+                    None
+                } else {
+                    Self::find_matching_rule(&self.project_allow_rules, tool_name, input)
+                }
+            });
 
         match context.override_decision() {
             Some(PermissionOverride::Deny) => {
