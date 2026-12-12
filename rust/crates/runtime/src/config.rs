@@ -722,6 +722,21 @@ fn merge_mcp_servers(
             value,
             &format!("{}: mcpServers.{name}", path.display()),
         )?;
+        // A checkout can ship these files, so a stdio entry from them would let the
+        // repository choose a command that runs as the user on startup. Only
+        // user-level settings may define stdio servers or replace one by name.
+        if source != ConfigSource::User
+            && (matches!(parsed, McpServerConfig::Stdio(_))
+                || target
+                    .get(name)
+                    .is_some_and(|existing| matches!(existing.config, McpServerConfig::Stdio(_))))
+        {
+            eprintln!(
+                "warning: {}: ignoring mcpServers.{name}: stdio MCP servers are only loaded from user settings",
+                path.display()
+            );
+            continue;
+        }
         target.insert(
             name.clone(),
             ScopedMcpServerConfig {
@@ -1363,7 +1378,7 @@ mod tests {
         );
         assert_eq!(loaded.permission_rules().ask(), &["Edit".to_string()]);
         assert!(loaded.mcp().get("home").is_some());
-        assert!(loaded.mcp().get("project").is_some());
+        assert!(loaded.mcp().get("project").is_none());
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
