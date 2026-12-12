@@ -11,8 +11,8 @@ use api::{
 use plugins::PluginTool;
 use reqwest::blocking::Client;
 use runtime::{
-    check_freshness, dedupe_superseded_commit_events, edit_file, execute_bash, glob_search,
-    grep_search, load_system_prompt,
+    build_linux_sandbox_command, check_freshness, dedupe_superseded_commit_events, edit_file,
+    execute_bash, glob_search, grep_search, load_system_prompt,
     lsp_client::LspRegistry,
     mcp_tool_bridge::McpToolRegistry,
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
@@ -393,12 +393,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                     "command": { "type": "string" },
                     "timeout": { "type": "integer", "minimum": 1 },
                     "description": { "type": "string" },
-                    "run_in_background": { "type": "boolean" },
-                    "dangerouslyDisableSandbox": { "type": "boolean" },
-                    "namespaceRestrictions": { "type": "boolean" },
-                    "isolateNetwork": { "type": "boolean" },
-                    "filesystemMode": { "type": "string", "enum": ["off", "workspace-only", "allow-list"] },
-                    "allowedMounts": { "type": "array", "items": { "type": "string" } }
+                    "run_in_background": { "type": "boolean" }
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -4739,10 +4734,11 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
     }
     let runtime = resolve_repl_runtime(&input.language)?;
     let started = Instant::now();
-    let mut process = Command::new(runtime.program);
+    let mut args: Vec<&str> = runtime.args.to_vec();
+    args.push(&input.code);
+    let mut process =
+        sandboxed_process(runtime.program, &args).map_err(|error| error.to_string())?;
     process
-        .args(runtime.args)
-        .arg(&input.code)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -5170,6 +5166,41 @@ fn command_exists(command: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Builds a process for model-supplied code, wrapped in the sandbox that user
+/// configuration requests for the current workspace.
+fn sandboxed_process(program: &str, args: &[&str]) -> std::io::Result<Command> {
+    let cwd = std::env::current_dir()?;
+    let status = runtime::configured_sandbox_status(&cwd);
+    let shell_command = std::iter::once(program)
+        .chain(args.iter().copied())
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(launcher) =
+        build_linux_sandbox_command(&format!("exec {shell_command}"), &cwd, &status)
+    {
+        let _ = std::fs::create_dir_all(cwd.join(".sandbox-home"));
+        let _ = std::fs::create_dir_all(cwd.join(".sandbox-tmp"));
+        let mut process = Command::new(launcher.program);
+        process
+            .args(launcher.args)
+            .current_dir(&cwd)
+            .envs(launcher.env);
+        return Ok(process);
+    }
+    let mut process = Command::new(program);
+    process.args(args);
+    if status.filesystem_active {
+        process.env("HOME", cwd.join(".sandbox-home"));
+        process.env("TMPDIR", cwd.join(".sandbox-tmp"));
+    }
+    Ok(process)
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 #[allow(clippy::too_many_lines)]
 fn execute_shell_command(
     shell: &str,
@@ -5178,15 +5209,14 @@ fn execute_shell_command(
     run_in_background: Option<bool>,
 ) -> std::io::Result<runtime::BashCommandOutput> {
     if run_in_background.unwrap_or(false) {
-        let child = std::process::Command::new(shell)
-            .arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-Command")
-            .arg(command)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+        let child = sandboxed_process(
+            shell,
+            &["-NoProfile", "-NonInteractive", "-Command", command],
+        )?
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
         return Ok(runtime::BashCommandOutput {
             stdout: String::new(),
             stderr: String::new(),
@@ -5206,12 +5236,10 @@ fn execute_shell_command(
         });
     }
 
-    let mut process = std::process::Command::new(shell);
-    process
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-Command")
-        .arg(command);
+    let mut process = sandboxed_process(
+        shell,
+        &["-NoProfile", "-NonInteractive", "-Command", command],
+    )?;
     process
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
