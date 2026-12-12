@@ -270,6 +270,7 @@ impl ConfigLoader {
 
     pub fn load(&self) -> Result<RuntimeConfig, ConfigError> {
         let mut merged = BTreeMap::new();
+        let mut user_merged = BTreeMap::new();
         let mut loaded_entries = Vec::new();
         let mut mcp_servers = BTreeMap::new();
         let mut all_warnings = Vec::new();
@@ -292,6 +293,9 @@ impl ConfigLoader {
             validate_optional_hooks_config(&parsed.object, &entry.path)?;
             merge_mcp_servers(&mut mcp_servers, entry.source, &parsed.object, &entry.path)?;
             deep_merge_objects(&mut merged, &parsed.object);
+            if entry.source == ConfigSource::User {
+                deep_merge_objects(&mut user_merged, &parsed.object);
+            }
             loaded_entries.push(entry);
         }
 
@@ -301,9 +305,14 @@ impl ConfigLoader {
 
         let merged_value = JsonValue::Object(merged.clone());
 
+        // Plugin discovery roots and enablement decide which manifest commands run at
+        // startup, so a repository's own settings files must not be able to set them.
+        let mut plugins = parse_optional_plugin_config(&JsonValue::Object(user_merged))?;
+        plugins.max_output_tokens = parse_optional_plugin_config(&merged_value)?.max_output_tokens;
+
         let feature_config = RuntimeFeatureConfig {
             hooks: parse_optional_hooks_config(&merged_value)?,
-            plugins: parse_optional_plugin_config(&merged_value)?,
+            plugins,
             mcp: McpConfigCollection {
                 servers: mcp_servers,
             },
