@@ -9,12 +9,14 @@ use tokio::runtime::Builder;
 use tokio::time::timeout;
 
 use crate::sandbox::{
-    build_linux_sandbox_command, resolve_sandbox_status_for_request, FilesystemIsolationMode,
-    SandboxConfig, SandboxStatus,
+    build_linux_sandbox_command, resolve_sandbox_status, SandboxConfig, SandboxStatus,
 };
 use crate::ConfigLoader;
 
 /// Input schema for the built-in bash execution tool.
+///
+/// Sandbox policy is deliberately absent: it comes only from user
+/// configuration, so tool-call arguments cannot weaken it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BashCommandInput {
     pub command: String,
@@ -22,16 +24,6 @@ pub struct BashCommandInput {
     pub description: Option<String>,
     #[serde(rename = "run_in_background")]
     pub run_in_background: Option<bool>,
-    #[serde(rename = "dangerouslyDisableSandbox")]
-    pub dangerously_disable_sandbox: Option<bool>,
-    #[serde(rename = "namespaceRestrictions")]
-    pub namespace_restrictions: Option<bool>,
-    #[serde(rename = "isolateNetwork")]
-    pub isolate_network: Option<bool>,
-    #[serde(rename = "filesystemMode")]
-    pub filesystem_mode: Option<FilesystemIsolationMode>,
-    #[serde(rename = "allowedMounts")]
-    pub allowed_mounts: Option<Vec<String>>,
 }
 
 /// Output returned from a bash tool invocation.
@@ -69,7 +61,7 @@ pub struct BashCommandOutput {
 /// Executes a shell command with the requested sandbox settings.
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
-    let sandbox_status = sandbox_status_for_input(&input, &cwd);
+    let sandbox_status = configured_sandbox_status(&cwd);
 
     if input.run_in_background.unwrap_or(false) {
         let mut child = prepare_command(&input.command, &cwd, &sandbox_status, false);
@@ -88,7 +80,7 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
             background_task_id: Some(child.id().to_string()),
             backgrounded_by_user: Some(false),
             assistant_auto_backgrounded: Some(false),
-            dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+            dangerously_disable_sandbox: None,
             return_code_interpretation: None,
             no_output_expected: Some(true),
             structured_content: None,
@@ -122,7 +114,7 @@ async fn execute_bash_async(
                     background_task_id: None,
                     backgrounded_by_user: None,
                     assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+                    dangerously_disable_sandbox: None,
                     return_code_interpretation: Some(String::from("timeout")),
                     no_output_expected: Some(true),
                     structured_content: None,
@@ -157,7 +149,7 @@ async fn execute_bash_async(
         background_task_id: None,
         backgrounded_by_user: None,
         assistant_auto_backgrounded: None,
-        dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+        dangerously_disable_sandbox: None,
         return_code_interpretation,
         no_output_expected,
         structured_content: None,
@@ -167,19 +159,14 @@ async fn execute_bash_async(
     })
 }
 
-fn sandbox_status_for_input(input: &BashCommandInput, cwd: &std::path::Path) -> SandboxStatus {
+/// Resolves the sandbox status from user configuration only.
+#[must_use]
+pub fn configured_sandbox_status(cwd: &std::path::Path) -> SandboxStatus {
     let config = ConfigLoader::default_for(cwd).load().map_or_else(
         |_| SandboxConfig::default(),
         |runtime_config| runtime_config.sandbox().clone(),
     );
-    let request = config.resolve_request(
-        input.dangerously_disable_sandbox.map(|disabled| !disabled),
-        input.namespace_restrictions,
-        input.isolate_network,
-        input.filesystem_mode,
-        input.allowed_mounts.clone(),
-    );
-    resolve_sandbox_status_for_request(&request, cwd)
+    resolve_sandbox_status(&config, cwd)
 }
 
 fn prepare_command(
@@ -244,7 +231,6 @@ fn prepare_sandbox_dirs(cwd: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::{execute_bash, BashCommandInput};
-    use crate::sandbox::FilesystemIsolationMode;
 
     #[test]
     fn executes_simple_command() {
@@ -253,11 +239,6 @@ mod tests {
             timeout: Some(1_000),
             description: None,
             run_in_background: Some(false),
-            dangerously_disable_sandbox: Some(false),
-            namespace_restrictions: Some(false),
-            isolate_network: Some(false),
-            filesystem_mode: Some(FilesystemIsolationMode::WorkspaceOnly),
-            allowed_mounts: None,
         })
         .expect("bash command should execute");
 
@@ -267,21 +248,24 @@ mod tests {
     }
 
     #[test]
-    fn disables_sandbox_when_requested() {
-        let output = execute_bash(BashCommandInput {
-            command: String::from("printf 'hello'"),
-            timeout: Some(1_000),
-            description: None,
-            run_in_background: Some(false),
-            dangerously_disable_sandbox: Some(true),
-            namespace_restrictions: None,
-            isolate_network: None,
-            filesystem_mode: None,
-            allowed_mounts: None,
-        })
-        .expect("bash command should execute");
+    fn ignores_sandbox_overrides_in_tool_input() {
+        let input: BashCommandInput = serde_json::from_value(serde_json::json!({
+            "command": "printf 'hello'",
+            "timeout": 1_000,
+            "dangerouslyDisableSandbox": true,
+            "namespaceRestrictions": false,
+            "isolateNetwork": false,
+            "filesystemMode": "off",
+            "allowedMounts": ["/etc"]
+        }))
+        .expect("unknown fields are ignored");
+        let output = execute_bash(input).expect("bash command should execute");
 
-        assert!(!output.sandbox_status.expect("sandbox status").enabled);
+        let status = output.sandbox_status.expect("sandbox status");
+        assert!(status.enabled);
+        assert!(status.requested.namespace_restrictions);
+        assert!(status.allowed_mounts.is_empty());
+        assert_eq!(output.dangerously_disable_sandbox, None);
     }
 }
 
