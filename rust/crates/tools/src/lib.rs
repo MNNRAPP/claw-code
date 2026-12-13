@@ -4924,7 +4924,9 @@ fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpec> {
             scope: ConfigScope::Settings,
             kind: ConfigKind::String,
             path: &["permissions", "defaultMode"],
-            options: Some(&["default", "plan", "acceptEdits", "dontAsk", "auto"]),
+            // The model may lower its own access but never raise it; higher
+            // modes are only honored from the user's own settings.
+            options: Some(&["default", "plan"]),
         },
         "language" => ConfigSettingSpec {
             scope: ConfigScope::Settings,

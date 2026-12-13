@@ -1072,11 +1072,19 @@ fn default_permission_mode() -> PermissionMode {
 fn config_permission_mode_for_current_dir() -> Option<PermissionMode> {
     let cwd = env::current_dir().ok()?;
     let loader = ConfigLoader::default_for(&cwd);
-    loader
-        .load()
-        .ok()?
-        .permission_mode()
-        .map(permission_mode_from_resolved)
+    let resolved = match loader.load() {
+        Ok(config) => config.permission_mode(),
+        // A settings file that fails to parse must not fall through to the
+        // full-access default; keep the user's own mode or fail closed.
+        Err(_) => Some(
+            loader
+                .load_user_only()
+                .ok()
+                .and_then(|config| config.permission_mode())
+                .unwrap_or(ResolvedPermissionMode::ReadOnly),
+        ),
+    };
+    resolved.map(permission_mode_from_resolved)
 }
 
 fn config_model_for_current_dir() -> Option<String> {

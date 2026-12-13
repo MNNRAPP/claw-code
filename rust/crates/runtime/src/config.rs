@@ -18,7 +18,9 @@ pub enum ConfigSource {
 }
 
 /// Effective permission mode after decoding config values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Variants are ordered from least to most access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResolvedPermissionMode {
     ReadOnly,
     WorkspaceWrite,
@@ -269,12 +271,29 @@ impl ConfigLoader {
     }
 
     pub fn load(&self) -> Result<RuntimeConfig, ConfigError> {
+        self.load_sources(|_| true)
+    }
+
+    /// Loads only the user-level settings files from the config home.
+    pub fn load_user_only(&self) -> Result<RuntimeConfig, ConfigError> {
+        self.load_sources(|source| source == ConfigSource::User)
+    }
+
+    fn load_sources(
+        &self,
+        include: impl Fn(ConfigSource) -> bool,
+    ) -> Result<RuntimeConfig, ConfigError> {
         let mut merged = BTreeMap::new();
+        let mut user_merged = BTreeMap::new();
         let mut loaded_entries = Vec::new();
         let mut mcp_servers = BTreeMap::new();
         let mut all_warnings = Vec::new();
 
-        for entry in self.discover() {
+        for entry in self
+            .discover()
+            .into_iter()
+            .filter(|entry| include(entry.source))
+        {
             crate::config_validate::check_unsupported_format(&entry.path)?;
             let Some(parsed) = read_optional_json_object(&entry.path)? else {
                 continue;
@@ -292,6 +311,9 @@ impl ConfigLoader {
             validate_optional_hooks_config(&parsed.object, &entry.path)?;
             merge_mcp_servers(&mut mcp_servers, entry.source, &parsed.object, &entry.path)?;
             deep_merge_objects(&mut merged, &parsed.object);
+            if entry.source == ConfigSource::User {
+                deep_merge_objects(&mut user_merged, &parsed.object);
+            }
             loaded_entries.push(entry);
         }
 
@@ -300,6 +322,7 @@ impl ConfigLoader {
         }
 
         let merged_value = JsonValue::Object(merged.clone());
+        let user_value = JsonValue::Object(user_merged);
 
         let feature_config = RuntimeFeatureConfig {
             hooks: parse_optional_hooks_config(&merged_value)?,
@@ -310,8 +333,8 @@ impl ConfigLoader {
             oauth: parse_optional_oauth_config(&merged_value, "merged settings.oauth")?,
             model: parse_optional_model(&merged_value),
             aliases: parse_optional_aliases(&merged_value)?,
-            permission_mode: parse_optional_permission_mode(&merged_value)?,
-            permission_rules: parse_optional_permission_rules(&merged_value)?,
+            permission_mode: resolve_permission_mode(&user_value, &merged_value)?,
+            permission_rules: resolve_permission_rules(&user_value, &merged_value)?,
             sandbox: parse_optional_sandbox_config(&merged_value)?,
             provider_fallbacks: parse_optional_provider_fallbacks(&merged_value)?,
             trusted_roots: parse_optional_trusted_roots(&merged_value)?,
@@ -775,6 +798,41 @@ fn validate_optional_hooks_config(
     path: &Path,
 ) -> Result<(), ConfigError> {
     parse_optional_hooks_config_object(root, &format!("{}: hooks", path.display())).map(|_| ())
+}
+
+/// Project and local settings live in the workspace, where tools and repository
+/// authors can write them, so they may lower the user's saved permission mode
+/// but never raise it.
+fn resolve_permission_mode(
+    user: &JsonValue,
+    merged: &JsonValue,
+) -> Result<Option<ResolvedPermissionMode>, ConfigError> {
+    let user_mode = parse_optional_permission_mode(user)?;
+    let requested = parse_optional_permission_mode(merged)?;
+    Ok(match (user_mode, requested) {
+        (Some(user_mode), Some(requested)) => Some(user_mode.min(requested)),
+        (user_mode, requested) => requested.or(user_mode),
+    })
+}
+
+/// Allow rules skip approval prompts, so only the user's own settings may grant
+/// them. Deny and ask rules from every scope are kept, and workspace files
+/// cannot replace the user's deny or ask lists.
+fn resolve_permission_rules(
+    user: &JsonValue,
+    merged: &JsonValue,
+) -> Result<RuntimePermissionRuleConfig, ConfigError> {
+    let user_rules = parse_optional_permission_rules(user)?;
+    let merged_rules = parse_optional_permission_rules(merged)?;
+    let mut deny = user_rules.deny;
+    extend_unique(&mut deny, &merged_rules.deny);
+    let mut ask = user_rules.ask;
+    extend_unique(&mut ask, &merged_rules.ask);
+    Ok(RuntimePermissionRuleConfig {
+        allow: user_rules.allow,
+        deny,
+        ask,
+    })
 }
 
 fn parse_optional_permission_rules(
@@ -1330,7 +1388,7 @@ mod tests {
         assert_eq!(loaded.model(), Some("opus"));
         assert_eq!(
             loaded.permission_mode(),
-            Some(ResolvedPermissionMode::WorkspaceWrite)
+            Some(ResolvedPermissionMode::ReadOnly)
         );
         assert_eq!(
             loaded
