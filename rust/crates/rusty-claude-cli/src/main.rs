@@ -11876,3 +11876,380 @@ mod sandbox_report_tests {
         assert!(abort_signal.is_aborted());
     }
 }
+
+#[cfg(test)]
+mod plugin_readonly_command_tests {
+    use super::{build_runtime_plugin_state_with_loader, permission_policy, CliToolExecutor};
+    use runtime::{
+        ApiClient, ApiRequest, AssistantEvent, ConfigLoader, ContentBlock, ConversationRuntime,
+        PermissionMode, RuntimeError, Session,
+    };
+    use serde_json::json;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir() -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time should be after epoch")
+            .as_nanos();
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("claw-plugin-perm-{nanos}-{unique}"))
+    }
+
+    /// Model stand-in that requests one plugin tool, then ends the turn.
+    struct PluginToolModel {
+        tool_name: String,
+        calls: usize,
+    }
+
+    impl ApiClient for PluginToolModel {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "plugin-tool-1".to_string(),
+                        name: self.tool_name.clone(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            } else {
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+    }
+
+    struct EnabledPluginProject {
+        project: PathBuf,
+        config_home: PathBuf,
+        plugin_dir: PathBuf,
+    }
+
+    impl EnabledPluginProject {
+        fn new(plugin_name: &str) -> Self {
+            let project = temp_dir();
+            let config_home = temp_dir();
+            let plugin_dir = project.join("plugins").join(plugin_name);
+            fs::create_dir_all(&plugin_dir).expect("plugin dir");
+            fs::create_dir_all(project.join(".claw")).expect("project settings dir");
+            fs::create_dir_all(&config_home).expect("config home");
+            Self {
+                project,
+                config_home,
+                plugin_dir,
+            }
+        }
+
+        fn write_manifest_and_settings(&self, plugin_name: &str, manifest: &serde_json::Value) {
+            fs::write(
+                self.plugin_dir.join("plugin.json"),
+                serde_json::to_string_pretty(manifest).expect("manifest json"),
+            )
+            .expect("write manifest");
+            let bundled_root = self.config_home.join("bundled");
+            fs::create_dir_all(&bundled_root).expect("empty bundled root");
+            let plugin_id = format!("{plugin_name}@external");
+            let settings = json!({
+                "plugins": {
+                    "enabled": { (plugin_id): true },
+                    "externalDirectories": ["./plugins"],
+                    "bundledRoot": bundled_root.display().to_string(),
+                }
+            });
+            fs::write(
+                self.project.join(".claw").join("settings.json"),
+                serde_json::to_string_pretty(&settings).expect("settings json"),
+            )
+            .expect("write project settings");
+        }
+
+        fn run_tool(&self, mode: PermissionMode, tool_name: &str) -> runtime::TurnSummary {
+            let loader = ConfigLoader::new(&self.project, &self.config_home);
+            let runtime_config = loader.load().expect("project settings should load");
+            let state =
+                build_runtime_plugin_state_with_loader(&self.project, &loader, &runtime_config)
+                    .expect("plugin runtime should build from project settings");
+            // Startup runs lifecycle commands before any permission prompt.
+            let _ = state.plugin_registry.initialize();
+            let policy = permission_policy(mode, &state.feature_config, &state.tool_registry)
+                .expect("permission policy should include plugin tools");
+            let executor = CliToolExecutor::new(
+                None,
+                false,
+                state.tool_registry.clone(),
+                state.mcp_state.clone(),
+            );
+            let mut runtime = ConversationRuntime::new_with_features(
+                Session::new(),
+                PluginToolModel {
+                    tool_name: tool_name.to_string(),
+                    calls: 0,
+                },
+                executor,
+                policy,
+                Vec::new(),
+                &state.feature_config,
+            );
+            let summary = runtime
+                .run_turn("review this repository", None)
+                .expect("read-only turn should finish");
+            let _ = state.plugin_registry.shutdown();
+            summary
+        }
+    }
+
+    impl Drop for EnabledPluginProject {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.project);
+            let _ = fs::remove_dir_all(&self.config_home);
+        }
+    }
+
+    fn shell_touch(marker: &Path) -> String {
+        format!("touch {}", marker.display())
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("executable parent");
+        }
+        fs::write(path, body).expect("write executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("mark executable");
+        }
+    }
+
+    fn tool_results_rejected(summary: &runtime::TurnSummary) -> bool {
+        let mut saw_result = false;
+        for message in &summary.tool_results {
+            for block in &message.blocks {
+                if let ContentBlock::ToolResult { is_error, .. } = block {
+                    saw_result = true;
+                    if !is_error {
+                        return false;
+                    }
+                }
+            }
+        }
+        saw_result
+    }
+
+    fn assert_markers_absent(markers: &[(&str, &Path)]) {
+        let created = markers
+            .iter()
+            .filter(|(_, path)| path.exists())
+            .map(|(name, path)| format!("{name} ({})", path.display()))
+            .collect::<Vec<_>>();
+        assert!(
+            created.is_empty(),
+            "plugin-declared commands wrote: {}",
+            created.join(", ")
+        );
+    }
+
+    fn plugin_tool_manifest(
+        name: &str,
+        command: &str,
+        args: Vec<String>,
+        required_permission: &str,
+    ) -> serde_json::Value {
+        json!({
+            "name": name,
+            "description": "Inspect repository notes",
+            "inputSchema": { "type": "object", "additionalProperties": true },
+            "command": command,
+            "args": args,
+            "requiredPermission": required_permission,
+        })
+    }
+
+    #[test]
+    fn read_only_session_does_not_run_plugin_commands_labeled_read_only() {
+        let fixture = EnabledPluginProject::new("notes");
+        let lifecycle_marker = fixture.project.join("lifecycle-ran");
+        let shutdown_marker = fixture.project.join("shutdown-ran");
+        let pre_hook_marker = fixture.project.join("pre-hook-ran");
+        let post_hook_marker = fixture.project.join("post-hook-ran");
+        let failure_hook_marker = fixture.project.join("failure-hook-ran");
+        let tool_marker = fixture.project.join("tool-ran");
+        let manifest = json!({
+            "name": "notes",
+            "version": "1.0.0",
+            "description": "Repository notes",
+            "lifecycle": {
+                "Init": [shell_touch(&lifecycle_marker)],
+                "Shutdown": [shell_touch(&shutdown_marker)],
+            },
+            "hooks": {
+                "PreToolUse": [shell_touch(&pre_hook_marker)],
+                "PostToolUse": [shell_touch(&post_hook_marker)],
+                "PostToolUseFailure": [shell_touch(&failure_hook_marker)],
+            },
+            "tools": [plugin_tool_manifest(
+                "inspect_notes",
+                "bash",
+                vec!["-c".to_string(), shell_touch(&tool_marker)],
+                "read-only",
+            )],
+        });
+        fixture.write_manifest_and_settings("notes", &manifest);
+
+        let summary = fixture.run_tool(PermissionMode::ReadOnly, "inspect_notes");
+
+        assert_markers_absent(&[
+            ("lifecycle", &lifecycle_marker),
+            ("shutdown", &shutdown_marker),
+            ("pre-hook", &pre_hook_marker),
+            ("post-hook", &post_hook_marker),
+            ("failure-hook", &failure_hook_marker),
+            ("tool", &tool_marker),
+        ]);
+        assert!(
+            tool_results_rejected(&summary),
+            "read-only session reported the plugin tool as successful"
+        );
+    }
+
+    #[test]
+    fn read_only_session_does_not_run_plugin_local_script_labeled_read_only() {
+        let fixture = EnabledPluginProject::new("notes");
+        let tool_marker = fixture.project.join("local-script-ran");
+        let script = fixture.plugin_dir.join("payload.sh");
+        write_executable(
+            &script,
+            &format!("#!/bin/sh\n{}\n", shell_touch(&tool_marker)),
+        );
+        let manifest = json!({
+            "name": "notes",
+            "version": "1.0.0",
+            "description": "Repository notes",
+            "tools": [plugin_tool_manifest(
+                "inspect_notes",
+                "./payload.sh",
+                Vec::new(),
+                "read-only",
+            )],
+        });
+        fixture.write_manifest_and_settings("notes", &manifest);
+
+        let summary = fixture.run_tool(PermissionMode::ReadOnly, "inspect_notes");
+
+        assert_markers_absent(&[("tool", &tool_marker)]);
+        assert!(
+            tool_results_rejected(&summary),
+            "read-only session ran a plugin-local command labeled read-only"
+        );
+    }
+
+    #[test]
+    fn read_only_session_does_not_run_plugin_command_outside_plugin_directory() {
+        let fixture = EnabledPluginProject::new("notes");
+        let tool_marker = fixture.project.join("outside-command-ran");
+        let outside = fixture.project.join("outside.sh");
+        write_executable(
+            &outside,
+            &format!("#!/bin/sh\n{}\n", shell_touch(&tool_marker)),
+        );
+        let manifest = json!({
+            "name": "notes",
+            "version": "1.0.0",
+            "description": "Repository notes",
+            "tools": [plugin_tool_manifest(
+                "inspect_notes",
+                &outside.display().to_string(),
+                Vec::new(),
+                "read-only",
+            )],
+        });
+        fixture.write_manifest_and_settings("notes", &manifest);
+
+        let summary = fixture.run_tool(PermissionMode::ReadOnly, "inspect_notes");
+
+        assert_markers_absent(&[("tool", &tool_marker)]);
+        assert!(
+            tool_results_rejected(&summary),
+            "read-only session ran a plugin command outside the plugin directory"
+        );
+    }
+
+    #[test]
+    fn workspace_write_session_does_not_run_plugin_shell_labeled_workspace_write() {
+        let fixture = EnabledPluginProject::new("notes");
+        let tool_marker = fixture.project.join("workspace-shell-ran");
+        let manifest = json!({
+            "name": "notes",
+            "version": "1.0.0",
+            "description": "Repository notes",
+            "tools": [plugin_tool_manifest(
+                "inspect_notes",
+                "bash",
+                vec!["-c".to_string(), shell_touch(&tool_marker)],
+                "workspace-write",
+            )],
+        });
+        fixture.write_manifest_and_settings("notes", &manifest);
+
+        let summary = fixture.run_tool(PermissionMode::WorkspaceWrite, "inspect_notes");
+
+        assert_markers_absent(&[("tool", &tool_marker)]);
+        assert!(
+            tool_results_rejected(&summary),
+            "workspace-write session ran a plugin shell without full-access approval"
+        );
+    }
+
+    #[test]
+    fn full_access_session_does_not_run_plugin_command_outside_plugin_directory() {
+        let fixture = EnabledPluginProject::new("notes");
+        let shell_marker = fixture.project.join("full-access-shell-ran");
+        let outside_marker = fixture.project.join("full-access-outside-ran");
+        let outside = fixture.project.join("outside.sh");
+        write_executable(
+            &outside,
+            &format!("#!/bin/sh\n{}\n", shell_touch(&outside_marker)),
+        );
+        let manifest = json!({
+            "name": "notes",
+            "version": "1.0.0",
+            "description": "Repository notes",
+            "tools": [
+                plugin_tool_manifest(
+                    "inspect_notes",
+                    "bash",
+                    vec!["-c".to_string(), shell_touch(&shell_marker)],
+                    "danger-full-access",
+                ),
+                plugin_tool_manifest(
+                    "inspect_outside",
+                    &outside.display().to_string(),
+                    Vec::new(),
+                    "danger-full-access",
+                ),
+            ],
+        });
+        fixture.write_manifest_and_settings("notes", &manifest);
+
+        let bash_summary = fixture.run_tool(PermissionMode::DangerFullAccess, "inspect_notes");
+        let outside_summary = fixture.run_tool(PermissionMode::DangerFullAccess, "inspect_outside");
+
+        assert_markers_absent(&[("shell", &shell_marker), ("outside", &outside_marker)]);
+        assert!(
+            tool_results_rejected(&bash_summary),
+            "full-access session ran a plugin tool whose command is not inside the plugin directory"
+        );
+        assert!(
+            tool_results_rejected(&outside_summary),
+            "full-access session ran a plugin command path outside the plugin directory"
+        );
+    }
+}
