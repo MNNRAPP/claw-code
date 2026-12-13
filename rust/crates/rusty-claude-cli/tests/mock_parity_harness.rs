@@ -120,7 +120,7 @@ fn clean_env_cli_reaches_mock_anthropic_service_across_scripted_parity_scenarios
         },
         ScenarioCase {
             name: "plugin_tool_roundtrip",
-            permission_mode: "workspace-write",
+            permission_mode: "danger-full-access",
             allowed_tools: None,
             stdin: None,
             prepare: prepare_plugin_fixture,
