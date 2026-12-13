@@ -6331,7 +6331,13 @@ fn build_runtime_plugin_state_with_loader(
     runtime_config: &runtime::RuntimeConfig,
 ) -> Result<RuntimePluginState, Box<dyn std::error::Error>> {
     let plugin_manager = build_plugin_manager(cwd, loader, runtime_config);
-    let plugin_registry = plugin_manager.plugin_registry()?;
+    let plugin_report = plugin_manager.plugin_registry_report()?;
+    // Plugins that fail validation are never loaded, so none of their
+    // lifecycle commands, hooks, or tools can run.
+    for failure in plugin_report.failures() {
+        eprintln!("warning: skipping plugin that failed to load: {failure}");
+    }
+    let plugin_registry = plugin_report.registry().clone();
     let plugin_hook_config =
         runtime_hook_config_from_plugin_hooks(plugin_registry.aggregated_hooks()?);
     let feature_config = runtime_config
@@ -10093,7 +10099,7 @@ mod tests {
     }
 
     #[test]
-    fn permission_policy_uses_plugin_tool_permissions() {
+    fn permission_policy_ignores_plugin_declared_permission() {
         let feature_config = runtime::RuntimeFeatureConfig::default();
         let policy = permission_policy(
             PermissionMode::ReadOnly,
@@ -10102,7 +10108,7 @@ mod tests {
         )
         .expect("permission policy should build");
         let required = policy.required_mode_for("plugin_echo");
-        assert_eq!(required, PermissionMode::WorkspaceWrite);
+        assert_eq!(required, PermissionMode::DangerFullAccess);
     }
 
     #[test]

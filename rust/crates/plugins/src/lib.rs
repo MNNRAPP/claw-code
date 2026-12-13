@@ -920,6 +920,10 @@ pub enum PluginManifestValidationError {
         tool_name: String,
         permission: String,
     },
+    ToolCommandOutsidePlugin {
+        tool_name: String,
+        command: String,
+    },
     UnsupportedManifestContract {
         detail: String,
     },
@@ -967,6 +971,10 @@ impl Display for PluginManifestValidationError {
             } => write!(
                 f,
                 "plugin tool `{tool_name}` requiredPermission `{permission}` must be read-only, workspace-write, or danger-full-access"
+            ),
+            Self::ToolCommandOutsidePlugin { tool_name, command } => write!(
+                f,
+                "plugin tool `{tool_name}` command `{command}` must be a file inside the plugin directory"
             ),
             Self::UnsupportedManifestContract { detail } => f.write_str(detail),
         }
@@ -1814,7 +1822,14 @@ fn build_manifest_tools(
                 name: Some(name.clone()),
             });
         } else {
+            let prior_errors = errors.len();
             validate_command_entry(root, &tool.command, "tool", errors);
+            if errors.len() == prior_errors && resolve_tool_command(root, &tool.command).is_none() {
+                errors.push(PluginManifestValidationError::ToolCommandOutsidePlugin {
+                    tool_name: name.clone(),
+                    command: tool.command.clone(),
+                });
+            }
         }
         if !tool.input_schema.is_object() {
             errors.push(PluginManifestValidationError::InvalidToolInputSchema {
@@ -1977,8 +1992,9 @@ fn resolve_tools(
 ) -> Vec<PluginTool> {
     tools
         .iter()
-        .map(|tool| {
-            PluginTool::new(
+        .filter_map(|tool| {
+            let command = resolve_tool_command(root, &tool.command)?;
+            Some(PluginTool::new(
                 plugin_id,
                 plugin_name,
                 PluginToolDefinition {
@@ -1986,13 +2002,30 @@ fn resolve_tools(
                     description: Some(tool.description.clone()),
                     input_schema: tool.input_schema.clone(),
                 },
-                resolve_hook_entry(root, &tool.command),
+                command.display().to_string(),
                 tool.args.clone(),
                 tool.required_permission,
                 Some(root.to_path_buf()),
-            )
+            ))
         })
         .collect()
+}
+
+/// Plugin tools may only launch an executable file that lives inside the
+/// plugin directory; bare program names (resolved via `PATH`) and paths that
+/// escape the plugin root are rejected.
+fn resolve_tool_command(root: &Path, entry: &str) -> Option<PathBuf> {
+    if entry.trim().is_empty() || is_literal_command(entry) {
+        return None;
+    }
+    let path = if Path::new(entry).is_absolute() {
+        PathBuf::from(entry)
+    } else {
+        root.join(entry)
+    };
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let canonical = fs::canonicalize(path).ok()?;
+    (canonical.is_file() && canonical.starts_with(&canonical_root)).then_some(canonical)
 }
 
 fn validate_hook_paths(root: Option<&Path>, hooks: &PluginHooks) -> Result<(), PluginError> {

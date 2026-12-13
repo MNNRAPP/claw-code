@@ -290,6 +290,9 @@ impl GlobalToolRegistry {
             .iter()
             .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(tool.name.as_str())))
             .map(|tool| (tool.name.clone(), tool.required_permission));
+        // A plugin's `requiredPermission` is self-declared by the plugin author,
+        // so it is never used for authorization: plugin tools spawn arbitrary
+        // processes and always need full-access approval.
         let plugin = self
             .plugin_tools
             .iter()
@@ -298,10 +301,11 @@ impl GlobalToolRegistry {
                     .is_none_or(|allowed| allowed.contains(tool.definition().name.as_str()))
             })
             .map(|tool| {
-                permission_mode_from_plugin(tool.required_permission())
-                    .map(|permission| (tool.definition().name.clone(), permission))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                (
+                    tool.definition().name.clone(),
+                    PermissionMode::DangerFullAccess,
+                )
+            });
         Ok(builtin.chain(runtime).chain(plugin).collect())
     }
 
@@ -369,15 +373,6 @@ impl GlobalToolRegistry {
 
 fn normalize_tool_name(value: &str) -> String {
     value.trim().replace('-', "_").to_ascii_lowercase()
-}
-
-fn permission_mode_from_plugin(value: &str) -> Result<PermissionMode, String> {
-    match value {
-        "read-only" => Ok(PermissionMode::ReadOnly),
-        "workspace-write" => Ok(PermissionMode::WorkspaceWrite),
-        "danger-full-access" => Ok(PermissionMode::DangerFullAccess),
-        other => Err(format!("unsupported plugin permission: {other}")),
-    }
 }
 
 #[must_use]
@@ -5378,10 +5373,9 @@ mod tests {
     use super::{
         agent_permission_policy, allowed_tools_for_subagent, classify_lane_failure,
         derive_agent_state, execute_agent_with_spawn, execute_tool, final_assistant_text,
-        maybe_commit_provenance, mvp_tool_specs, permission_mode_from_plugin,
-        persist_agent_terminal_state, push_output_block, run_task_packet, AgentInput, AgentJob,
-        GlobalToolRegistry, LaneEventName, LaneFailureClass, ProviderRuntimeClient,
-        SubagentToolExecutor,
+        maybe_commit_provenance, mvp_tool_specs, persist_agent_terminal_state, push_output_block,
+        run_task_packet, AgentInput, AgentJob, GlobalToolRegistry, LaneEventName, LaneFailureClass,
+        ProviderRuntimeClient, SubagentToolExecutor,
     };
     use api::OutputContentBlock;
     use runtime::ProviderFallbackConfig;
@@ -6101,17 +6095,6 @@ mod tests {
         assert!(error
             .to_string()
             .contains("requires workspace-write permission"));
-    }
-
-    #[test]
-    fn permission_mode_from_plugin_rejects_invalid_inputs() {
-        let unknown_permission = permission_mode_from_plugin("admin")
-            .expect_err("unknown plugin permission should fail");
-        assert!(unknown_permission.contains("unsupported plugin permission: admin"));
-
-        let empty_permission =
-            permission_mode_from_plugin("").expect_err("empty plugin permission should fail");
-        assert!(empty_permission.contains("unsupported plugin permission: "));
     }
 
     #[test]
