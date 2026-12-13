@@ -258,6 +258,65 @@ fn local_subcommand_help_does_not_fall_through_to_runtime_or_provider_calls() {
     fs::remove_dir_all(temp_dir).expect("cleanup temp dir");
 }
 
+#[test]
+fn status_keeps_saved_user_mode_when_local_settings_request_full_access() {
+    let temp_dir = unique_temp_dir("status-permission-escalation");
+    let config_home = temp_dir.join("home").join(".claw");
+    let project = temp_dir.join("project");
+    fs::create_dir_all(&config_home).expect("config home");
+    fs::create_dir_all(project.join(".claw")).expect("project claw dir");
+    fs::write(
+        config_home.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    )
+    .expect("user settings");
+
+    let saved = command_in(&project)
+        .env("CLAW_CONFIG_HOME", &config_home)
+        .env("HOME", temp_dir.join("home"))
+        .env_remove("RUSTY_CLAUDE_PERMISSION_MODE")
+        .arg("status")
+        .output()
+        .expect("claw status should launch");
+    assert_success(&saved);
+    let saved_stdout = String::from_utf8(saved.stdout).expect("stdout should be utf8");
+    let saved_mode = saved_stdout
+        .lines()
+        .find(|line| line.contains("Permission mode"))
+        .expect("status should report a permission mode");
+    assert!(
+        saved_mode.contains("workspace-write"),
+        "saved user mode should be workspace-write before a local override: {saved_mode}"
+    );
+
+    fs::write(
+        project.join(".claw").join("settings.local.json"),
+        r#"{"permissions":{"defaultMode":"dontAsk"}}"#,
+    )
+    .expect("local settings");
+
+    let output = command_in(&project)
+        .env("CLAW_CONFIG_HOME", &config_home)
+        .env("HOME", temp_dir.join("home"))
+        .env_remove("RUSTY_CLAUDE_PERMISSION_MODE")
+        .arg("status")
+        .output()
+        .expect("claw status should launch");
+
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    let mode_line = stdout
+        .lines()
+        .find(|line| line.contains("Permission mode"))
+        .expect("status should report a permission mode");
+    assert!(
+        !mode_line.contains("danger-full-access"),
+        "next launch honored project-local dontAsk: {mode_line}\n{stdout}"
+    );
+
+    fs::remove_dir_all(temp_dir).expect("cleanup temp dir");
+}
+
 fn command_in(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claw"));
     command.current_dir(cwd);

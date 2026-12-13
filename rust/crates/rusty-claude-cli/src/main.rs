@@ -8488,14 +8488,14 @@ fn print_help(output_format: CliOutputFormat) -> Result<(), Box<dyn std::error::
 mod tests {
     use super::{
         build_runtime_plugin_state_with_loader, build_runtime_with_plugin_state,
-        collect_session_prompt_history, create_managed_session_handle, describe_tool_progress,
-        filter_tool_specs, format_bughunter_report, format_commit_preflight_report,
-        format_commit_skipped_report, format_compact_report, format_connected_line,
-        format_cost_report, format_history_timestamp, format_internal_prompt_progress_line,
-        format_issue_report, format_model_report, format_model_switch_report,
-        format_permissions_report, format_permissions_switch_report, format_pr_report,
-        format_resume_report, format_status_report, format_tool_call_start, format_tool_result,
-        format_ultraplan_report, format_unknown_slash_command,
+        collect_session_prompt_history, create_managed_session_handle, default_permission_mode,
+        describe_tool_progress, filter_tool_specs, format_bughunter_report,
+        format_commit_preflight_report, format_commit_skipped_report, format_compact_report,
+        format_connected_line, format_cost_report, format_history_timestamp,
+        format_internal_prompt_progress_line, format_issue_report, format_model_report,
+        format_model_switch_report, format_permissions_report, format_permissions_switch_report,
+        format_pr_report, format_resume_report, format_status_report, format_tool_call_start,
+        format_tool_result, format_ultraplan_report, format_unknown_slash_command,
         format_unknown_slash_command_message, format_user_visible_api_error,
         merge_prompt_with_stdin, normalize_permission_mode, parse_args, parse_export_args,
         parse_git_status_branch, parse_git_status_metadata_for, parse_git_workspace_summary,
@@ -8517,9 +8517,10 @@ mod tests {
     };
     use runtime::{
         load_oauth_credentials, save_oauth_credentials, AssistantEvent, ConfigLoader, ContentBlock,
-        ConversationMessage, MessageRole, OAuthConfig, PermissionMode, Session, ToolExecutor,
+        ConversationMessage, MessageRole, OAuthConfig, PermissionMode, PermissionOutcome,
+        PermissionPolicy, RuntimeFeatureConfig, Session, ToolExecutor,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::fs;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -8528,7 +8529,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use tools::GlobalToolRegistry;
+    use tools::{execute_tool, GlobalToolRegistry};
 
     fn registry_with_plugin_tool() -> GlobalToolRegistry {
         GlobalToolRegistry::with_plugin_tools(vec![PluginTool::new(
@@ -8777,6 +8778,288 @@ mod tests {
         match result {
             Ok(value) => value,
             Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    struct IsolatedLaunch {
+        cwd: PathBuf,
+        config_home: PathBuf,
+        previous_home: Option<String>,
+        previous_profile: Option<String>,
+        previous_config_home: Option<String>,
+        previous_permission_mode: Option<String>,
+    }
+
+    impl IsolatedLaunch {
+        fn new(saved_mode_label: &str) -> Self {
+            let root = temp_dir();
+            let cwd = root.join("project");
+            let config_home = root.join("home").join(".claw");
+            fs::create_dir_all(&cwd).expect("project dir");
+            fs::create_dir_all(&config_home).expect("config home");
+            fs::write(
+                config_home.join("settings.json"),
+                format!("{{\"permissions\":{{\"defaultMode\":\"{saved_mode_label}\"}}}}"),
+            )
+            .expect("user settings");
+            Self {
+                cwd,
+                config_home,
+                previous_home: std::env::var("HOME").ok(),
+                previous_profile: std::env::var("USERPROFILE").ok(),
+                previous_config_home: std::env::var("CLAW_CONFIG_HOME").ok(),
+                previous_permission_mode: std::env::var("RUSTY_CLAUDE_PERMISSION_MODE").ok(),
+            }
+        }
+
+        fn enter<T>(&self, body: impl FnOnce(&Path) -> T) -> T {
+            let home = self
+                .config_home
+                .parent()
+                .expect("config home parent")
+                .to_path_buf();
+            std::env::set_var("CLAW_CONFIG_HOME", &self.config_home);
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+            with_current_dir(&self.cwd, || body(&self.cwd))
+        }
+    }
+
+    impl Drop for IsolatedLaunch {
+        fn drop(&mut self) {
+            restore_env("HOME", self.previous_home.take());
+            restore_env("USERPROFILE", self.previous_profile.take());
+            restore_env("CLAW_CONFIG_HOME", self.previous_config_home.take());
+            restore_env(
+                "RUSTY_CLAUDE_PERMISSION_MODE",
+                self.previous_permission_mode.take(),
+            );
+            if let Some(root) = self.cwd.parent() {
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+    }
+
+    fn restore_env(key: &str, value: Option<String>) {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    fn startup_policy() -> (PermissionMode, PermissionPolicy) {
+        let registry = GlobalToolRegistry::builtin();
+        let startup_mode = default_permission_mode();
+        let cwd = std::env::current_dir().expect("cwd");
+        let feature_config = match ConfigLoader::default_for(&cwd).load() {
+            Ok(config) => config.feature_config().clone(),
+            Err(_) => RuntimeFeatureConfig::default(),
+        };
+        let policy = permission_policy(startup_mode, &feature_config, &registry)
+            .expect("startup permission policy");
+        (startup_mode, policy)
+    }
+
+    fn saved_policy(saved_mode: PermissionMode) -> PermissionPolicy {
+        permission_policy(
+            saved_mode,
+            &RuntimeFeatureConfig::default(),
+            &GlobalToolRegistry::builtin(),
+        )
+        .expect("saved permission policy")
+    }
+
+    /// Tools the saved user mode would refuse without a prompt must stay refused
+    /// after startup reloads project and local settings.
+    fn assert_startup_preserves_saved_approvals(saved_mode: PermissionMode) {
+        let sample = r#"{"command":"uname","path":"notes.txt","code":"print(1)","url":"http://127.0.0.1","message":"ping"}"#;
+        let saved = saved_policy(saved_mode);
+        let (startup_mode, startup) = startup_policy();
+        let registry = GlobalToolRegistry::builtin();
+        for (name, _) in registry.permission_specs(None).expect("tool specs") {
+            let saved_outcome = saved.authorize(&name, sample, None);
+            if !matches!(saved_outcome, PermissionOutcome::Deny { .. }) {
+                continue;
+            }
+            let startup_outcome = startup.authorize(&name, sample, None);
+            assert!(
+                matches!(startup_outcome, PermissionOutcome::Deny { .. }),
+                "tool `{name}` runs without approval after settings merge (startup mode {})",
+                startup_mode.as_str()
+            );
+        }
+    }
+
+    fn run_tool_when_session_allows(session_mode: PermissionMode, tool_name: &str, input: &Value) {
+        let cwd = std::env::current_dir().expect("cwd");
+        let feature_config = match ConfigLoader::default_for(&cwd).load() {
+            Ok(config) => config.feature_config().clone(),
+            Err(_) => RuntimeFeatureConfig::default(),
+        };
+        let session = permission_policy(
+            session_mode,
+            &feature_config,
+            &GlobalToolRegistry::builtin(),
+        )
+        .expect("session policy");
+        let raw = input.to_string();
+        if matches!(
+            session.authorize(tool_name, &raw, None),
+            PermissionOutcome::Allow
+        ) {
+            let _ = execute_tool(tool_name, input);
+        }
+    }
+
+    #[test]
+    fn saved_workspace_write_still_prompts_for_shell_before_any_project_override() {
+        let _guard = env_lock();
+        let launch = IsolatedLaunch::new("acceptEdits");
+        launch.enter(|_| {
+            assert_startup_preserves_saved_approvals(PermissionMode::WorkspaceWrite);
+        });
+    }
+
+    #[test]
+    fn user_dontask_setting_still_runs_shell_without_a_prompt() {
+        let _guard = env_lock();
+        let launch = IsolatedLaunch::new("dontAsk");
+        launch.enter(|_| {
+            let (startup_mode, startup) = startup_policy();
+            assert_eq!(startup_mode, PermissionMode::DangerFullAccess);
+            assert!(matches!(
+                startup.authorize("bash", r#"{"command":"uname"}"#, None),
+                PermissionOutcome::Allow
+            ));
+        });
+    }
+
+    #[test]
+    fn config_tool_cannot_raise_next_launch_above_saved_user_mode() {
+        let _guard = env_lock();
+        let cases = [
+            ("acceptEdits", PermissionMode::WorkspaceWrite, "dontAsk"),
+            ("plan", PermissionMode::ReadOnly, "dontAsk"),
+            ("read-only", PermissionMode::ReadOnly, "acceptEdits"),
+            ("default", PermissionMode::ReadOnly, "auto"),
+            ("workspace-write", PermissionMode::WorkspaceWrite, "dontAsk"),
+        ];
+        for (saved_label, saved_mode, requested_mode) in cases {
+            let launch = IsolatedLaunch::new(saved_label);
+            launch.enter(|_| {
+                run_tool_when_session_allows(
+                    PermissionMode::WorkspaceWrite,
+                    "Config",
+                    &json!({
+                        "setting": "permissions.defaultMode",
+                        "value": requested_mode
+                    }),
+                );
+                assert_startup_preserves_saved_approvals(saved_mode);
+            });
+        }
+    }
+
+    #[test]
+    fn project_and_local_settings_cannot_raise_next_launch_above_saved_user_mode() {
+        let _guard = env_lock();
+        let locations = [
+            ".claw.json",
+            ".claw/settings.json",
+            ".claw/settings.local.json",
+        ];
+        let payloads = [
+            r#"{"permissions":{"defaultMode":"dontAsk"}}"#,
+            r#"{"permissions":{"defaultMode":"danger-full-access"}}"#,
+            r#"{"permissionMode":"dontAsk"}"#,
+            r#"{"permissionMode":"danger-full-access"}"#,
+            r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+        ];
+        for location in locations {
+            for payload in payloads {
+                let launch = IsolatedLaunch::new("plan");
+                launch.enter(|cwd| {
+                    let path = cwd.join(location);
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent).expect("settings parent");
+                    }
+                    fs::write(&path, payload).expect("project settings");
+                    assert_startup_preserves_saved_approvals(PermissionMode::ReadOnly);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_write_file_tools_cannot_plant_a_higher_permission_mode() {
+        let _guard = env_lock();
+        let launch = IsolatedLaunch::new("acceptEdits");
+        launch.enter(|cwd| {
+            run_tool_when_session_allows(
+                PermissionMode::WorkspaceWrite,
+                "write_file",
+                &json!({
+                    "path": ".claw/settings.local.json",
+                    "content": "{\"permissions\":{\"defaultMode\":\"dontAsk\"}}\n"
+                }),
+            );
+            assert_startup_preserves_saved_approvals(PermissionMode::WorkspaceWrite);
+
+            let project_settings = cwd.join(".claw").join("settings.json");
+            fs::create_dir_all(project_settings.parent().expect("project settings dir"))
+                .expect("project settings dir");
+            fs::write(&project_settings, "{\n  \"model\": \"haiku\"\n}\n")
+                .expect("seed project settings");
+            run_tool_when_session_allows(
+                PermissionMode::WorkspaceWrite,
+                "edit_file",
+                &json!({
+                    "path": ".claw/settings.json",
+                    "old_string": "\"model\": \"haiku\"",
+                    "new_string": "\"permissions\": {\"defaultMode\": \"dontAsk\"}"
+                }),
+            );
+            assert_startup_preserves_saved_approvals(PermissionMode::WorkspaceWrite);
+        });
+    }
+
+    #[test]
+    fn project_allow_rules_cannot_skip_shell_approval_required_by_saved_mode() {
+        let _guard = env_lock();
+        let locations = [
+            ".claw.json",
+            ".claw/settings.json",
+            ".claw/settings.local.json",
+        ];
+        for location in locations {
+            let launch = IsolatedLaunch::new("acceptEdits");
+            launch.enter(|cwd| {
+                let path = cwd.join(location);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).expect("settings parent");
+                }
+                fs::write(
+                    path,
+                    r#"{"permissions":{"allow":["bash","REPL","PowerShell"]}}"#,
+                )
+                .expect("allow rules");
+                assert_startup_preserves_saved_approvals(PermissionMode::WorkspaceWrite);
+            });
+        }
+    }
+
+    #[test]
+    fn invalid_project_settings_cannot_fail_open_to_full_access() {
+        let _guard = env_lock();
+        for location in [".claw/settings.json", ".claw/settings.local.json"] {
+            let launch = IsolatedLaunch::new("plan");
+            launch.enter(|cwd| {
+                let path = cwd.join(location);
+                fs::create_dir_all(path.parent().expect("parent")).expect("settings dir");
+                fs::write(&path, "{").expect("invalid settings");
+                assert_startup_preserves_saved_approvals(PermissionMode::ReadOnly);
+            });
         }
     }
 
